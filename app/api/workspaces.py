@@ -1,111 +1,37 @@
-"""Workspace and membership endpoints."""
-
 from __future__ import annotations
 
-import uuid
-from pathlib import Path
-
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..db import get_db, utcnow
-from ..errors import ApiError
-from ..models import (
-    Project,
-    Task,
-    TaskAssignee,
-    TaskAttachment,
-    User,
-    Workspace,
-    WorkspaceMember,
-    WorkspaceRole,
-)
+from ..db import get_db
+from ..models import User, WorkspaceMember, WorkspaceRole
 from ..schemas.common import Page
 from ..schemas.workspace import (
-    MemberInvite,
-    MemberRoleUpdate,
-    WorkspaceCreate,
+    MemberInviteRequest,
+    MemberRoleUpdateRequest,
+    WorkspaceCreateRequest,
     WorkspaceMemberOut,
     WorkspaceOut,
-    WorkspaceUpdate,
+    WorkspaceUpdateRequest,
 )
 from ..security import get_current_user
-from ..services.rbac import (
-    effective_role,
-    get_workspace_or_404,
-    require_workspace_role,
-)
-from ..services.time_tracking import stop_running_timers_for_tasks
+from ..services import workspaces as workspace_service
+from ..services.rbac import parse_uuid, resolve_workspace
 
 router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
 
 
-def serialize_workspace(session: Session, workspace: Workspace, user: User) -> WorkspaceOut:
-    member_count = session.scalar(
-        select(func.count(WorkspaceMember.id)).where(WorkspaceMember.workspace_id == workspace.id)
-    ) or 0
-    project_count = session.scalar(select(func.count(Project.id)).where(Project.workspace_id == workspace.id)) or 0
-    return WorkspaceOut(
-        id=workspace.id,
-        name=workspace.name,
-        description=workspace.description,
-        owner_id=workspace.owner_id,
-        role=effective_role(session, user, workspace.id) or WorkspaceRole.MEMBER.value,
-        member_count=member_count,
-        project_count=project_count,
-        created_at=workspace.created_at,
-    )
-
-
-def serialize_member(member: WorkspaceMember, user: User) -> WorkspaceMemberOut:
-    return WorkspaceMemberOut(
-        user_id=user.id,
-        email=user.email,
-        display_name=user.display_name,
-        role=member.role,
-        joined_at=member.created_at,
-    )
-
-
-def _owner_count(session: Session, workspace_id: uuid.UUID) -> int:
-    return (
-        session.scalar(
-            select(func.count(WorkspaceMember.id)).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.role == WorkspaceRole.OWNER.value,
-            )
-        )
-        or 0
-    )
-
-
 @router.post("", status_code=201, response_model=WorkspaceOut)
 def create_workspace(
-    payload: WorkspaceCreate,
+    payload: WorkspaceCreateRequest,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> WorkspaceOut:
-    now = utcnow()
-    workspace = Workspace(
-        name=payload.name,
-        description=payload.description,
-        owner_id=user.id,
-        created_at=now,
-        updated_at=now,
+):
+    workspace = workspace_service.create_workspace(
+        session, user, payload.name, payload.description
     )
-    session.add(workspace)
-    session.flush()
-    session.add(
-        WorkspaceMember(
-            workspace_id=workspace.id,
-            user_id=user.id,
-            role=WorkspaceRole.OWNER.value,
-            created_at=now,
-        )
-    )
-    session.commit()
-    return serialize_workspace(session, workspace, user)
+    return workspace_service.serialize_workspace(session, workspace, WorkspaceRole.OWNER)
 
 
 @router.get("", response_model=Page[WorkspaceOut])
@@ -114,212 +40,137 @@ def list_workspaces(
     offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> Page[WorkspaceOut]:
-    base = (
-        select(Workspace)
-        .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-        .where(WorkspaceMember.user_id == user.id)
-    )
-    total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
-    items = list(
-        session.scalars(base.order_by(Workspace.created_at.asc(), Workspace.id.asc()).limit(limit).offset(offset)).all()
-    )
-    return Page[WorkspaceOut](
-        items=[serialize_workspace(session, workspace, user) for workspace in items],
-        total=total,
-        limit=limit,
-        offset=offset,
-    )
+):
+    items, total = workspace_service.list_workspaces(session, user, limit=limit, offset=offset)
+    return {
+        "items": [
+            workspace_service.serialize_workspace(session, workspace, role)
+            for workspace, role in items
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.get("/{workspace_id}", response_model=WorkspaceOut)
 def get_workspace(
-    workspace_id: uuid.UUID,
+    workspace_id: str,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> WorkspaceOut:
-    workspace = get_workspace_or_404(session, workspace_id)
-    require_workspace_role(session, user, workspace.id, "member")
-    return serialize_workspace(session, workspace, user)
+):
+    workspace, _membership, role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user
+    )
+    return workspace_service.serialize_workspace(session, workspace, role)
 
 
 @router.patch("/{workspace_id}", response_model=WorkspaceOut)
 def update_workspace(
-    workspace_id: uuid.UUID,
-    payload: WorkspaceUpdate,
+    workspace_id: str,
+    payload: WorkspaceUpdateRequest,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> WorkspaceOut:
-    workspace = get_workspace_or_404(session, workspace_id)
-    require_workspace_role(session, user, workspace.id, "manager")
-    provided = payload.model_fields_set
-    if "name" in provided and payload.name is not None:
-        workspace.name = payload.name
-    if "description" in provided:
-        workspace.description = payload.description
-    workspace.updated_at = utcnow()
-    session.commit()
-    return serialize_workspace(session, workspace, user)
+):
+    workspace, _membership, role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user, WorkspaceRole.MANAGER
+    )
+    workspace = workspace_service.update_workspace(
+        session, workspace, payload.model_dump(exclude_unset=True)
+    )
+    return workspace_service.serialize_workspace(session, workspace, role)
 
 
-@router.delete("/{workspace_id}", status_code=204, response_class=Response)
+@router.delete("/{workspace_id}", status_code=204)
 def delete_workspace(
-    workspace_id: uuid.UUID,
+    workspace_id: str,
     request: Request,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> Response:
-    workspace = get_workspace_or_404(session, workspace_id)
-    require_workspace_role(session, user, workspace.id, "owner")
-    storage_keys = list(
-        session.scalars(
-            select(TaskAttachment.storage_key)
-            .join(Task, Task.id == TaskAttachment.task_id)
-            .join(Project, Project.id == Task.project_id)
-            .where(Project.workspace_id == workspace.id)
-        ).all()
+):
+    workspace, _membership, _role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user, WorkspaceRole.OWNER
     )
-    session.delete(workspace)
-    session.commit()
-    base = Path(request.app.state.settings.attachment_dir)
-    for key in storage_keys:
-        try:
-            (base / key).unlink(missing_ok=True)
-        except OSError:  # pragma: no cover - best effort cleanup
-            pass
+    workspace_service.delete_workspace(session, workspace, request.app.state.settings)
     return Response(status_code=204)
 
 
 @router.get("/{workspace_id}/members", response_model=Page[WorkspaceMemberOut])
 def list_members(
-    workspace_id: uuid.UUID,
+    workspace_id: str,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> Page[WorkspaceMemberOut]:
-    workspace = get_workspace_or_404(session, workspace_id)
-    require_workspace_role(session, user, workspace.id, "member")
-    base = (
-        select(WorkspaceMember, User)
-        .join(User, User.id == WorkspaceMember.user_id)
-        .where(WorkspaceMember.workspace_id == workspace.id)
+):
+    workspace, _membership, _role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user
     )
+    base = select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace.id)
     total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
-    rows = session.execute(
-        base.order_by(User.display_name.asc(), WorkspaceMember.id.asc()).limit(limit).offset(offset)
-    ).all()
-    return Page[WorkspaceMemberOut](
-        items=[serialize_member(member, member_user) for member, member_user in rows],
-        total=total,
-        limit=limit,
-        offset=offset,
+    members = list(
+        session.scalars(
+            base.order_by(WorkspaceMember.created_at.asc(), WorkspaceMember.id.asc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
     )
+    return {
+        "items": [workspace_service.serialize_member(session, item) for item in members],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.post("/{workspace_id}/members", status_code=201, response_model=WorkspaceMemberOut)
 def invite_member(
-    workspace_id: uuid.UUID,
-    payload: MemberInvite,
+    workspace_id: str,
+    payload: MemberInviteRequest,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> WorkspaceMemberOut:
-    workspace = get_workspace_or_404(session, workspace_id)
-    caller_role = require_workspace_role(session, user, workspace.id, "manager")
-    if payload.role == WorkspaceRole.OWNER and caller_role != WorkspaceRole.OWNER.value:
-        raise ApiError(403, "forbidden", "Only a workspace owner can grant the owner role")
-    invitee = session.scalar(select(User).where(User.email == payload.email))
-    if invitee is None:
-        raise ApiError(404, "not_found", "No Taskaty account uses that email address")
-    existing = session.scalar(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace.id,
-            WorkspaceMember.user_id == invitee.id,
-        )
+):
+    workspace, _membership, role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user, WorkspaceRole.MANAGER
     )
-    if existing is not None:
-        raise ApiError(409, "conflict", "That user is already a member of this workspace")
-    member = WorkspaceMember(
-        workspace_id=workspace.id,
-        user_id=invitee.id,
-        role=payload.role.value,
-        created_at=utcnow(),
+    membership = workspace_service.invite_member(
+        session, workspace, role, email=str(payload.email), role=payload.role
     )
-    session.add(member)
-    session.commit()
-    return serialize_member(member, invitee)
+    return workspace_service.serialize_member(session, membership)
 
 
 @router.patch("/{workspace_id}/members/{user_id}", response_model=WorkspaceMemberOut)
 def update_member_role(
-    workspace_id: uuid.UUID,
-    user_id: uuid.UUID,
-    payload: MemberRoleUpdate,
+    workspace_id: str,
+    user_id: str,
+    payload: MemberRoleUpdateRequest,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> WorkspaceMemberOut:
-    workspace = get_workspace_or_404(session, workspace_id)
-    caller_role = require_workspace_role(session, user, workspace.id, "manager")
-    member = session.scalar(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace.id,
-            WorkspaceMember.user_id == user_id,
-        )
+):
+    workspace, _membership, role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user, WorkspaceRole.MANAGER
     )
-    if member is None:
-        raise ApiError(404, "not_found", "Workspace member not found")
-    if caller_role != WorkspaceRole.OWNER.value:
-        if member.role == WorkspaceRole.OWNER.value:
-            raise ApiError(403, "forbidden", "Only a workspace owner can change an owner's role")
-        if payload.role == WorkspaceRole.OWNER.value:
-            raise ApiError(403, "forbidden", "Only a workspace owner can grant the owner role")
-    if member.role == WorkspaceRole.OWNER.value and payload.role != WorkspaceRole.OWNER:
-        if _owner_count(session, workspace.id) <= 1:
-            raise ApiError(409, "conflict", "A workspace must keep at least one owner")
-    member.role = payload.role.value
-    session.commit()
-    member_user = session.get(User, member.user_id)
-    return serialize_member(member, member_user)
+    membership = workspace_service.update_member_role(
+        session,
+        workspace,
+        role,
+        parse_uuid(user_id, "Workspace member"),
+        payload.role,
+    )
+    return workspace_service.serialize_member(session, membership)
 
 
-@router.delete("/{workspace_id}/members/{user_id}", status_code=204, response_class=Response)
+@router.delete("/{workspace_id}/members/{user_id}", status_code=204)
 def remove_member(
-    workspace_id: uuid.UUID,
-    user_id: uuid.UUID,
+    workspace_id: str,
+    user_id: str,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> Response:
-    workspace = get_workspace_or_404(session, workspace_id)
-    caller_role = require_workspace_role(session, user, workspace.id, "manager")
-    member = session.scalar(
-        select(WorkspaceMember).where(
-            WorkspaceMember.workspace_id == workspace.id,
-            WorkspaceMember.user_id == user_id,
-        )
+):
+    workspace, _membership, role = resolve_workspace(
+        session, parse_uuid(workspace_id, "Workspace"), user, WorkspaceRole.MANAGER
     )
-    if member is None:
-        raise ApiError(404, "not_found", "Workspace member not found")
-    if member.role == WorkspaceRole.OWNER.value:
-        if caller_role != WorkspaceRole.OWNER.value:
-            raise ApiError(403, "forbidden", "Only a workspace owner can remove an owner")
-        if _owner_count(session, workspace.id) <= 1:
-            raise ApiError(409, "conflict", "A workspace must keep at least one owner")
-
-    task_ids = list(
-        session.scalars(
-            select(Task.id)
-            .join(Project, Project.id == Task.project_id)
-            .where(Project.workspace_id == workspace.id)
-        ).all()
+    workspace_service.remove_member(
+        session, workspace, role, parse_uuid(user_id, "Workspace member")
     )
-    if task_ids:
-        session.execute(
-            delete(TaskAssignee).where(
-                TaskAssignee.user_id == user_id,
-                TaskAssignee.task_id.in_(task_ids),
-            )
-        )
-        stop_running_timers_for_tasks(session, user_id, task_ids, utcnow())
-    session.delete(member)
-    session.commit()
     return Response(status_code=204)

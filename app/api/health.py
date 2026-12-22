@@ -1,5 +1,3 @@
-"""Health endpoint used by the container health check."""
-
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
@@ -11,9 +9,15 @@ router = APIRouter(tags=["health"])
 
 @router.get("/healthz")
 def healthz(request: Request):
+    settings = request.app.state.settings
     try:
-        with request.app.state.sessionmaker() as session:
+        session = request.app.state.session_factory()
+        try:
             session.execute(text("SELECT 1"))
+        finally:
+            session.close()
     except Exception:
-        return JSONResponse(status_code=503, content={"status": "degraded", "database": "error"})
-    return {"status": "ok", "database": "ok", "version": "1.0.0"}
+        return JSONResponse(
+            status_code=503, content={"status": "degraded", "database": "error"}
+        )
+    return {"status": "ok", "database": "ok", "version": settings.version}
