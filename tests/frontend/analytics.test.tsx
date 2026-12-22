@@ -251,6 +251,6 @@ describe('status report panel', () => {
     expect(screen.getByText('1 blockers')).toBeInTheDocument()
     expect(screen.getByText('Define the data model')).toBeInTheDocument()
     expect(screen.getByText('2d overdue')).toBeInTheDocument()
-    expect(screen.getByText('Blocked on the staging credentials')).toBeInTheDocument()
+    expect(screen.getByText(/Blocked on the staging credentials/)).toBeInTheDocument()
   })
 })

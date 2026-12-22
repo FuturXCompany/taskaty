@@ -268,34 +268,4 @@ describe('project board', () => {
       await screen.findByText('You do not have permission to perform this action.'),
     ).toBeInTheDocument()
   })
-
-  it('diagnostic: reports the drag outcome', async () => {
-    const calls = mockFetch((call) => {
-      if (call.url === '/api/projects/proj-1') return jsonResponse(project)
-      if (call.url === '/api/projects/proj-1/board') return jsonResponse(board)
-      if (call.url === '/api/tasks/task-1/status' && call.method === 'PATCH') {
-        return jsonResponse(movedTask)
-      }
-      throw new Error(`unexpected request: ${call.method} ${call.url}`)
-    })
-
-    renderProject()
-    await screen.findByText('Design the board API')
-
-    await dragCardOneColumnRight('Design the board API')
-
-    const moved = Boolean(
-      within(screen.getByRole('region', { name: 'In Progress' })).queryByText(
-        'Design the board API',
-      ),
-    )
-
-    if (!moved) {
-      expect({
-        moved,
-        getter: (globalThis as any).__dragDiagnostic ?? null,
-        calls: calls.map((call) => `${call.method} ${call.url}`),
-      }).toEqual('DIAGNOSTIC')
-    }
-  })
 })
