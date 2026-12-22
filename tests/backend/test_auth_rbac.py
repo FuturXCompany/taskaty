@@ -7,7 +7,8 @@ import jwt
 from sqlalchemy import select
 
 from app.models import User
-from tests.conftest import TEST_SECRET
+
+TEST_SECRET = "test-secret-key-not-for-production"
 
 
 def _token(user_id: str, *, secret: str = TEST_SECRET, delta: timedelta = timedelta(hours=1)) -> str:
@@ -169,9 +170,7 @@ async def test_update_me_rejects_capacity_out_of_range(client, make_user):
 
 async def test_update_me_rejects_unknown_fields(client, make_user):
     actor = await make_user()
-    response = await client.patch(
-        "/api/users/me", json={"role": "admin"}, headers=actor.headers
-    )
+    response = await client.patch("/api/users/me", json={"role": "admin"}, headers=actor.headers)
     assert response.status_code == 400
     assert response.json()["error"]["fields"][0]["field"] == "role"
 
