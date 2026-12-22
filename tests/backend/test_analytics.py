@@ -185,8 +185,7 @@ async def test_milestone_progress_uses_weighted_estimates(
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["project_id"] == project_id
-    entry = body["milestones"][0]
-    assert entry["milestone_id"] == milestone_id
+    entry = {item["milestone_id"]: item for item in body["milestones"]}[milestone_id]
     assert entry["task_count"] == 2
     assert entry["completed_task_count"] == 1
     assert entry["total_weight"] == 8.0
@@ -209,7 +208,7 @@ async def test_unestimated_tasks_carry_a_weight_of_one(
     response = await client.get(
         f"/api/projects/{project_id}/analytics/milestones", headers=owner.headers
     )
-    entry = response.json()["milestones"][0]
+    entry = {item["milestone_id"]: item for item in response.json()["milestones"]}[milestone_id]
     assert entry["total_weight"] == 1.0
     assert entry["completion_percent"] == 100.0
 
@@ -219,17 +218,26 @@ async def test_milestone_is_overdue_when_the_target_date_has_passed(
 ):
     owner = workspace_with_project["owner"]
     project_id = workspace_with_project["project_id"]
-    milestone = await client.post(
+
+    late = await client.post(
         f"/api/projects/{project_id}/milestones",
         json={"title": "Already late", "target_date": _iso(timedelta(days=-3))},
         headers=owner.headers,
     )
-    milestone_id = milestone.json()["id"]
-    await make_task(project_id, owner, title="Open", milestone_id=milestone_id)
+    late_id = late.json()["id"]
+    await make_task(project_id, owner, title="Open", milestone_id=late_id)
+
+    ahead = await client.post(
+        f"/api/projects/{project_id}/milestones",
+        json={"title": "Still ahead", "target_date": _iso(timedelta(days=30))},
+        headers=owner.headers,
+    )
+    ahead_id = ahead.json()["id"]
+    await make_task(project_id, owner, title="Planned", milestone_id=ahead_id)
 
     response = await client.get(
         f"/api/projects/{project_id}/analytics/milestones", headers=owner.headers
     )
     entries = {item["milestone_id"]: item for item in response.json()["milestones"]}
-    assert entries[milestone_id]["is_overdue"] is True
-    assert entries[workspace_with_project["milestone_id"]]["is_overdue"] is False
+    assert entries[late_id]["is_overdue"] is True
+    assert entries[ahead_id]["is_overdue"] is False
