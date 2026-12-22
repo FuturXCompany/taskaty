@@ -1,0 +1,1 @@
+"""Taskaty backend application package."""
