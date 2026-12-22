@@ -19,7 +19,7 @@ testing strategy and how the product is built and shipped.
 | Backend language | **Python 3.12** | The whole domain (RBAC, analytics aggregation, CSV export, scheduled jobs) is plain server-side logic with heavy data shaping. Python keeps that code short and readable, and its ecosystem covers every piece the product needs: typed validation, an ORM that runs on both SQLite and PostgreSQL, JWT, Argon2 and pytest. |
 | Backend framework | **FastAPI 0.115** + **Pydantic v2** | Typed request/response models give us field-level `400` validation for free (issue #2), generate the OpenAPI schema that the frontend client is typed from, and the dependency-injection system is a natural home for the RBAC guards (`require_workspace_role`, `require_global_role`). |
 | ORM / migrations | **SQLAlchemy 2.0** (typed declarative) + **Alembic** | One model layer that runs unchanged on SQLite and PostgreSQL. Alembic gives reviewable schema migrations for the production database. |
-| Database | **SQLite** for tests and local development, **PostgreSQL 16** in production | The test suite must run in CI with no external services, so tests use a throwaway SQLite file per test session. Production uses PostgreSQL via `DATABASE_URL`. Both are supported by the same SQLAlchemy models; the only dialect-specific code is the `ON CONFLICT DO NOTHING` upsert used by the alert job, which both dialects support. |
+| Database | **SQLite** for tests and local development, **PostgreSQL 16** in production | The test suite must run in CI with no external services, so tests use a throwaway in-memory SQLite database per test. Production uses PostgreSQL via `DATABASE_URL`. Both are supported by the same SQLAlchemy models; the only dialect-specific code is the `ON CONFLICT DO NOTHING` upsert used by the alert job, which both dialects support. |
 | Auth | **JWT bearer tokens** (HS256, `PyJWT`) + **Argon2** password hashing (`argon2-cffi`) | Stateless bearer tokens match the `POST /api/auth/login` → `Authorization: Bearer` contract in issue #4 and need no session store. Argon2id is the current default recommendation for password hashing. |
 | Frontend | **React 18 + TypeScript 5 + Vite 5** | The board, the task drawer and the analytics dashboard are stateful, drag-and-drop-heavy screens. React's component model fits them, TypeScript keeps the API contract honest, and Vite builds a static bundle in seconds that the API process can serve directly. |
 | Routing / data fetching | **React Router 6** + a small typed `fetch` client (`frontend/src/api/`) | No extra state-management library: server data is fetched per screen with a tiny `useApi` hook and cached in component state. Keeps the dependency surface small and the tests fast. |
@@ -29,7 +29,7 @@ testing strategy and how the product is built and shipped.
 | Frontend tests | **Vitest** + **@testing-library/react** + **jsdom** | Fast, no browser download, and the standard way to test React components. |
 | Acceptance tests | **pytest** driving the real HTTP API through `httpx` | Issue #12's scenarios run against the full application stack (routers → services → database) with a fresh SQLite database. |
 | Container | **Docker**, multi-stage build, single image | The product ships as one deployable service: the API and the compiled frontend bundle in one container on port `8000`. |
-| CI/CD | **GitHub Actions** (`ci.yml`, `cd.yml`) | Already the repository's pipeline; `cd.yml` publishes the image to GHCR on release. |
+| CI/CD | **GitHub Actions** (`ci.yml`, `cd.yml`) | Already the repository's pipeline; `cd.yml` publishes the image to GHCR and creates the release when a version tag is pushed. |
 
 ### Why a single service
 
@@ -80,7 +80,7 @@ several API replicas. The schema is written once with SQLAlchemy's portable type
                             │ SQLAlchemy
               ┌─────────────┴─────────────┐
               │  PostgreSQL (prod)        │
-              │  SQLite file (dev/test)   │
+              │  SQLite in-memory (test)  │
               └───────────────────────────┘
                             │
               ┌─────────────┴─────────────┐
@@ -93,7 +93,7 @@ several API replicas. The schema is written once with SQLAlchemy's portable type
 
 | Module | Responsibility |
 | --- | --- |
-| `app/main.py` | `create_app()` factory: settings, CORS, routers, exception handlers, SPA static mount, lifespan (migrations + alert scheduler). |
+| `app/main.py` | `create_app(settings=None)` factory: settings, CORS, routers, exception handlers, SPA static mount, lifespan (migrations + alert scheduler). |
 | `app/config.py` | `Settings` (pydantic-settings) read from environment variables. |
 | `app/db.py` | Engine, `SessionLocal`, `get_db` dependency, `Base`. |
 | `app/security.py` | Argon2 hash/verify, JWT encode/decode, `current_user` dependency. |
@@ -101,14 +101,14 @@ several API replicas. The schema is written once with SQLAlchemy's portable type
 | `app/schemas/` | Pydantic models mirroring the API surface in §5. |
 | `app/api/` | Thin routers: parse, authorise, delegate to a service, serialise. No business logic. |
 | `app/services/rbac.py` | Effective-role resolution and the permission guards used by every router. |
-| `app/services/tasks.py` | Task CRUD, subtask nesting, dependency cycle detection, status transitions. |
+| `app/services/tasks.py` | Task CRUD, subtask nesting, dependency cycle detection, status transitions, deletion cascades. |
 | `app/services/board.py` | Board grouping and the list/timeline projections. |
 | `app/services/comments.py` | Comment creation, `@mention` parsing, blocker flagging, quick approval. |
 | `app/services/time_tracking.py` | Manual entries, timer start/stop, totals. |
 | `app/services/notifications.py` | Notification creation with `dedupe_key` upsert, listing, read marking. |
 | `app/services/analytics.py` | Workload, velocity and milestone-progress computations (§7). |
 | `app/services/reports.py` | Status report assembly and CSV serialisation. |
-| `app/services/attachments.py` | Multipart upload, size limits, metadata persistence, download. |
+| `app/services/attachments.py` | Multipart upload, size limits, metadata persistence, download, file cleanup on delete. |
 | `app/jobs/deadline_alerts.py` | The reminder/overdue sweep and its CLI entry point. |
 | `app/jobs/scheduler.py` | Background asyncio loop that calls the sweep every `ALERT_INTERVAL_SECONDS`. |
 
@@ -182,9 +182,14 @@ class TimeEntrySource(str, Enum):
 | `password_hash` | TEXT | Argon2id hash; never returned by the API |
 | `display_name` | TEXT | required, 1–120 chars |
 | `role` | TEXT | `GlobalRole`, default `member` |
-| `weekly_capacity_hours` | NUMERIC(6,2) | default `40.00`; used by the workload capacity ratio |
+| `weekly_capacity_hours` | NUMERIC(6,2) | default `40.00`; **CHECK `weekly_capacity_hours > 0 AND weekly_capacity_hours <= 168`** |
 | `is_active` | BOOLEAN | default `true` |
 | `created_at`, `updated_at` | TIMESTAMP | |
+
+`weekly_capacity_hours` is the denominator of the workload `capacity_ratio` (§7.1). The
+`CHECK` constraint guarantees it is never zero or negative, so the division is always
+defined. It is set through `PATCH /api/users/me` (self) or `PATCH /api/users/{id}` (global
+`admin`) — see §5.2 — and both reject a value `<= 0` or `> 168` with `400`.
 
 **`workspaces`**
 
@@ -207,7 +212,8 @@ class TimeEntrySource(str, Enum):
 | `created_at` | TIMESTAMP | |
 
 Unique constraint `(workspace_id, user_id)`. Creating a workspace inserts the creator as
-`owner`.
+`owner`. **Invariant: every workspace has at least one member with `role = 'owner'`** —
+enforced by the service layer on both `PATCH` and `DELETE` of a membership (§5.3).
 
 **`projects`**
 
@@ -239,14 +245,14 @@ Always returned ordered by `target_date ASC, created_at ASC`.
 | --- | --- | --- |
 | `id` | UUID | PK |
 | `project_id` | UUID | FK → `projects.id`, `ON DELETE CASCADE` |
-| `milestone_id` | UUID | FK → `milestones.id`, nullable |
-| `parent_task_id` | UUID | FK → `tasks.id`, nullable; self-referential |
+| `milestone_id` | UUID | FK → `milestones.id`, nullable, **`ON DELETE SET NULL`** |
+| `parent_task_id` | UUID | FK → `tasks.id`, nullable, **`ON DELETE CASCADE`**; self-referential |
 | `title` | TEXT | required, 1–200 chars |
 | `description` | TEXT | nullable |
 | `status` | TEXT | `TaskStatus`, default `todo` |
 | `priority` | TEXT | `TaskPriority`, default `medium` |
 | `estimate_hours` | NUMERIC(6,2) | nullable, must be `>= 0` |
-| `start_date` | TIMESTAMP | nullable; defaults to `created_at` in the timeline projection |
+| `start_date` | TIMESTAMP | nullable; the timeline projection falls back to the UTC date of `created_at` |
 | `due_date` | TIMESTAMP | nullable |
 | `completed_at` | TIMESTAMP | nullable; set when status becomes `completed` |
 | `completed_by` | UUID | FK → `users.id`, nullable |
@@ -259,11 +265,21 @@ Indexes: `(project_id, status)`, `(project_id, due_date)`, `(parent_task_id)`,
 
 Rules enforced in the service layer:
 
+- **A new task always starts in `todo`.** `status` is not an accepted field on create or
+  update; the only way to change it is `PATCH /api/tasks/{id}/status` (§5.6), so every
+  transition is audited and notified.
 - A subtask (`parent_task_id` set) must belong to the same `project_id` as its parent —
-  otherwise `400`.
+  otherwise `400` with `fields: [{"field": "parent_task_id", …}]`.
 - A subtask inherits its parent's `milestone_id` when the request does not set one.
 - Nesting is limited to one level: a task that already has a parent cannot itself be a
   parent (`400`).
+- **`milestone_id` must reference a milestone of the task's own project.** On create the
+  milestone is checked against the `{id}` project in the path; on update it is checked
+  against the task's existing `project_id`. A milestone that does not exist, or that
+  belongs to a different project, returns `400` with
+  `fields: [{"field": "milestone_id", "message": "milestone does not belong to this project"}]`.
+  (A milestone id that does not exist at all is also `400`, not `404`, because it is a
+  field of the request body rather than the addressed resource.)
 - `estimate_hours < 0` → `400`.
 
 **`task_assignees`** — composite PK `(task_id, user_id)`, both FKs with `ON DELETE CASCADE`,
@@ -274,7 +290,7 @@ of the project's workspace (`400` otherwise).
 `tasks.id` with `ON DELETE CASCADE`, plus `created_at`. `task_id` depends on
 `depends_on_task_id` (the prerequisite). Self-dependencies and cycles are rejected with
 `400`; the cycle check is a breadth-first walk over the dependency graph from the proposed
-prerequisite.
+prerequisite. Both tasks must belong to the same project (`400` otherwise).
 
 **`task_attachments`**
 
@@ -300,8 +316,8 @@ prerequisite.
 | `is_blocker` | BOOLEAN | default `false` |
 | `created_at`, `updated_at` | TIMESTAMP | |
 
-**`comment_mentions`** — `(comment_id, mentioned_user_id)` composite PK. Populated by the
-mention parser; drives the `mention` notifications.
+**`comment_mentions`** — `(comment_id, mentioned_user_id)` composite PK, both FKs with
+`ON DELETE CASCADE`. Populated by the mention parser; drives the `mention` notifications.
 
 **`time_entries`**
 
@@ -331,10 +347,10 @@ running timer per user. Starting a timer while another is running stops the prev
 first (creating its time entry) and returns the new timer — see §5.8.
 
 **`task_status_changes`** — audit trail for issue #1: `id`, `task_id`, `from_status`,
-`to_status`, `changed_by`, `changed_at`, `note`.
+`to_status`, `changed_by`, `changed_at`, `note`. `task_id` FK `ON DELETE CASCADE`.
 
 **`task_approvals`** — `id`, `task_id`, `reviewer_id`, `from_status`, `to_status`,
-`created_at`. Written by `POST /api/tasks/{id}/approve`.
+`created_at`. Written by `POST /api/tasks/{id}/approve`. `task_id` FK `ON DELETE CASCADE`.
 
 **`notifications`**
 
@@ -345,14 +361,18 @@ first (creating its time entry) and returns the new timer — see §5.8.
 | `type` | TEXT | `NotificationType` |
 | `title` | TEXT | short, rendered in the bell list |
 | `body` | TEXT | nullable |
-| `task_id` | UUID | nullable, FK → `tasks.id` |
-| `project_id` | UUID | nullable, FK → `projects.id` |
+| `task_id` | UUID | nullable, FK → `tasks.id`, **`ON DELETE SET NULL`** |
+| `project_id` | UUID | nullable, FK → `projects.id`, **`ON DELETE SET NULL`** |
 | `dedupe_key` | TEXT | **UNIQUE**, nullable |
 | `created_at` | TIMESTAMP | |
 | `read_at` | TIMESTAMP | nullable |
 
-`dedupe_key` is the idempotency mechanism for the alert job (§8). Notifications created by
-user actions (mentions, review requests) leave it `NULL`, so they are never deduplicated.
+`dedupe_key` is the idempotency mechanism for the alert job (§8.2) and is **recipient
+scoped**: it contains the recipient's `user_id`, so one notification per assignee / per
+manager survives the UNIQUE index. Notifications created by user actions (mentions, review
+requests, approvals, assignments, status changes) leave it `NULL`; both SQLite and
+PostgreSQL treat `NULL`s as distinct in a UNIQUE index, so those rows are never
+deduplicated.
 
 ### Relationships
 
@@ -378,17 +398,23 @@ Taskaty has two role axes, and both are enforced **server-side on every protecte
 endpoint** — the UI only hides what the API would reject.
 
 - **Global role** (`users.role`): `admin`, `project_manager`, `member`. It governs
-  account-level administration. `admin` is also a superuser for every workspace.
+  **account-level** capabilities only — the things that are not scoped to a workspace.
 - **Workspace role** (`workspace_members.role`): `owner`, `manager`, `member`. It governs
   everything inside a workspace: projects, milestones, tasks, members, analytics.
+
+The two axes are deliberately separate. A global role never grants access to a workspace
+the user is not a member of, and a workspace role never grants account-level powers.
 
 ### Effective role
 
 ```
 effective_role(user, workspace):
-    if user.role == "admin":            return "admin"     # superuser
     membership = workspace_members.find(workspace_id, user.id)
-    return membership.role if membership else None
+    if membership is None:
+        return None                                  # not a member -> 403
+    if user.role == "project_manager" and membership.role == "member":
+        return "manager"                             # see below
+    return membership.role
 ```
 
 `None` means the caller is not a member: every workspace-scoped endpoint answers `403`
@@ -396,32 +422,79 @@ effective_role(user, workspace):
 cannot see, and `404` for an id that does not exist at all, so that a caller cannot probe
 for workspace ids).
 
-Role ordering for "at least this role" checks: `member < manager < owner < admin`.
+Role ordering for "at least this role" checks: `member < manager < owner`.
 
-### Permission matrix
+### Global role semantics
 
-| Capability | `admin` (global) | workspace `owner` | workspace `manager` | workspace `member` |
-| --- | :---: | :---: | :---: | :---: |
-| Read workspace, projects, milestones, tasks, board, comments, time entries | ✅ | ✅ | ✅ | ✅ |
-| Create / update / delete projects and milestones | ✅ | ✅ | ✅ | ❌ 403 |
-| List workspace members | ✅ | ✅ | ✅ | ✅ |
-| Invite a member, change a member's role, remove a member | ✅ | ✅ | ✅ | ❌ 403 |
-| Delete the workspace | ✅ | ✅ | ❌ 403 | ❌ 403 |
-| Create / update / delete tasks, subtasks, dependencies, attachments | ✅ | ✅ | ✅ | ✅ |
-| Move a task's status, comment, `@mention`, flag a blocker, approve a status | ✅ | ✅ | ✅ | ✅ |
-| Log time, start / stop a timer | ✅ | ✅ | ✅ | ✅ |
-| Read analytics and status reports (JSON and CSV) | ✅ | ✅ | ✅ | ❌ 403 |
-| List users, change a user's global role | ✅ | ❌ 403 | ❌ 403 | ❌ 403 |
-| Trigger the deadline-alert job manually | ✅ | ❌ 403 | ❌ 403 | ❌ 403 |
+| Capability | `admin` | `project_manager` | `member` |
+| --- | :---: | :---: | :---: |
+| Register, sign in, read own profile (`GET /api/auth/me`) | ✅ | ✅ | ✅ |
+| Update own profile and weekly capacity (`PATCH /api/users/me`) | ✅ | ✅ | ✅ |
+| Create a workspace (`POST /api/workspaces`) | ✅ | ✅ | ✅ |
+| **Act as a workspace `manager` in every workspace they belong to** | ❌ | ✅ | ❌ |
+| List users (`GET /api/users`) | ✅ | ❌ 403 | ❌ 403 |
+| Change a user's global role (`PATCH /api/users/{id}/role`) | ✅ | ❌ 403 | ❌ 403 |
+| Edit another user's profile, capacity or active flag (`PATCH /api/users/{id}`) | ✅ | ❌ 403 | ❌ 403 |
+| Trigger the deadline-alert job (`POST /api/jobs/deadline-alerts`) | ✅ | ❌ 403 | ❌ 403 |
 
-Notes:
+**What a global `project_manager` can do that a global `member` cannot.** Exactly one
+thing, and it is enforced in `effective_role()` above: a `project_manager` who is a member
+of a workspace is treated as a workspace **`manager`** there, even when their stored
+membership role is `member`. Concretely, that means a global `project_manager` may, in any
+workspace they belong to:
+
+- create, update and delete projects and milestones;
+- invite members, change a member's role and remove members (within the limits below);
+- read the analytics endpoints and the status report, JSON and CSV.
+
+A global `member` with the same stored workspace role `member` gets `403` on all three.
+Everything else is identical between the two global roles: neither can list users, change a
+global role, edit another account or trigger the alert job, and neither can reach a
+workspace they are not a member of.
+
+`admin` is an **account-administration role only**. It is *not* a workspace superuser: an
+`admin` who is not a member of a workspace gets `403` on that workspace's endpoints exactly
+like anyone else, and `GET /api/workspaces` returns only the workspaces the caller belongs
+to for every user, admins included (issue #3). This is why `Workspace.role` is always a
+`WorkspaceRole` — `owner`, `manager` or `member` — and never `"admin"`.
+
+### Workspace role capabilities
+
+Applies to every user, whatever their global role, based on their **effective** workspace
+role:
+
+| Capability | `owner` | `manager` | `member` |
+| --- | :---: | :---: | :---: |
+| Read workspace, projects, milestones, tasks, board, comments, time entries | ✅ | ✅ | ✅ |
+| Create / update / delete projects and milestones | ✅ | ✅ | ❌ 403 |
+| List workspace members | ✅ | ✅ | ✅ |
+| Invite a member | ✅ | ✅ | ❌ 403 |
+| Change a member's role / remove a member | ✅ | ✅ (see limits) | ❌ 403 |
+| Delete the workspace | ✅ | ❌ 403 | ❌ 403 |
+| Create / update / delete tasks, subtasks, dependencies, attachments | ✅ | ✅ | ✅ |
+| Move a task's status, comment, `@mention`, flag a blocker, approve a status | ✅ | ✅ | ✅ |
+| Log time, start / stop a timer | ✅ | ✅ | ✅ |
+| Read analytics and status reports (JSON and CSV) | ✅ | ✅ | ❌ 403 |
+
+**Membership-management limits.** To stop a manager from escalating their own privileges:
+
+- Only an `owner` may **grant** the `owner` role, **change** an `owner`'s role, or
+  **remove** an `owner`. A `manager` attempting any of those gets `403`.
+- A `manager` may invite, re-role and remove `manager` and `member` rows.
+- **Last-owner protection** applies to both `PATCH` and `DELETE` on a membership: a request
+  that would leave the workspace with no `owner` returns `409` with
+  `code: "conflict"` and the message `"A workspace must keep at least one owner"`. This
+  covers demoting the last owner (`PATCH {role: "manager"}`) and removing them
+  (`DELETE`), including a user demoting or removing themselves.
+
+Other notes:
 
 - Any authenticated user may create a workspace (`POST /api/workspaces`) and becomes its
   `owner` (issue #3).
-- A `member` may create and edit tasks — that is the point of the product — but may not
-  restructure the project or see team analytics.
+- A workspace `member` may create and edit tasks — that is the point of the product — but
+  may not restructure the project or see team analytics.
 - `GET /api/projects/{id}/analytics/*` and `GET /api/projects/{id}/reports/status` require
-  `owner`, `manager` or global `admin`; a plain `member` gets `403` (issue #8).
+  effective workspace role `owner` or `manager`; a plain `member` gets `403` (issue #8).
 - A user may only read or modify their **own** notifications and time entries; another
   user's notification id returns `404`.
 
@@ -465,12 +538,44 @@ attachment upload (`multipart/form-data`) and the CSV report (`text/csv`).
 `payload_too_large`, `internal_error`. FastAPI's default `422` is remapped to `400` so that
 every validation failure in the acceptance criteria returns `400` with `fields` populated.
 
-**Pagination.** List endpoints accept `limit` (default `50`, max `200`) and `offset`
-(default `0`) and return `{ "items": [...], "total": 42, "limit": 50, "offset": 0 }`.
-Endpoints that return a fixed-size collection (board columns, milestones, analytics
-buckets) return a plain object instead and are marked as such.
+**Unknown request fields are rejected.** Every request schema sets
+`model_config = ConfigDict(extra="forbid")`, so a field the endpoint does not accept
+returns `400` with `code: "validation_error"` and a `fields` entry naming it. This is how
+`status` on `TaskCreate` / `TaskUpdate` is refused (§5.5).
+
+**Pagination — one shape everywhere.** Every paginated list endpoint:
+
+- accepts `limit` (integer, default `50`, min `1`, max `200`) and `offset` (integer,
+  default `0`, min `0`); a value outside those bounds returns `400`;
+- returns
+
+```json
+{ "items": [], "total": 42, "limit": 50, "offset": 0 }
+```
+
+where `total` is the count of **all** matching rows, not the page. A few endpoints add one
+extra aggregate field computed over the whole filtered set rather than the page
+(`total_hours` on time entries, `unread_count` on notifications); those are listed
+explicitly below.
+
+This applies to: `GET /api/users`, `GET /api/workspaces`, `GET /api/workspaces/{id}/members`,
+`GET /api/workspaces/{id}/projects`, `GET /api/projects/{id}/milestones`,
+`GET /api/projects/{id}/tasks`, `GET /api/tasks/{id}/attachments`,
+`GET /api/tasks/{id}/comments`, `GET /api/tasks/{id}/time-entries`,
+`GET /api/notifications`.
+
+The following endpoints are **not** paginated and return a single object, because their
+collections are fixed-size or bounded by the resource itself: `GET /api/projects/{id}/board`
+(always four columns), `GET /api/projects/{id}` (a project with its milestones embedded),
+`GET /api/tasks/{id}` (a task with its subtasks, dependencies and attachments embedded),
+`GET /api/timers/active`, and the four analytics/report endpoints.
 
 **Timestamps** are ISO-8601 UTC, e.g. `2026-03-14T09:30:00Z`.
+
+**Rounding.** Every derived number is rounded with `ROUND_HALF_UP` to the precision stated
+in §7, and every threshold comparison (`over_capacity`, `is_overdue`) is evaluated on the
+**rounded value that the API returns**, so a client never sees `capacity_ratio: 1.00`
+alongside `over_capacity: true`.
 
 ### 5.1 Health
 
@@ -489,7 +594,9 @@ It runs `SELECT 1` against the database and returns `503` with
 | `POST` | `/api/auth/register` | none | `{email, password, display_name}` | `{user, access_token, token_type, expires_in}` | `201`, `400` (invalid email / password < 8 chars / missing display name), `409` (email already registered) |
 | `POST` | `/api/auth/login` | none | `{email, password}` | `{access_token, token_type:"bearer", expires_in, user}` | `200`, `400`, `401` (bad credentials) |
 | `GET` | `/api/auth/me` | any authenticated | — | `User` | `200`, `401` |
-| `GET` | `/api/users` | global `admin` | `?role=&q=&limit=&offset=` | `{items: [User], total, limit, offset}` | `200`, `401`, `403` |
+| `PATCH` | `/api/users/me` | any authenticated | `{display_name?, weekly_capacity_hours?}` | `User` | `200`, `400`, `401` |
+| `GET` | `/api/users` | global `admin` | `?role=&q=&limit=&offset=` | `{items: [User], total, limit, offset}` | `200`, `400`, `401`, `403` |
+| `PATCH` | `/api/users/{id}` | global `admin` | `{display_name?, weekly_capacity_hours?, is_active?}` | `User` | `200`, `400`, `401`, `403`, `404` |
 | `PATCH` | `/api/users/{id}/role` | global `admin` | `{role}` | `User` | `200`, `400`, `401`, `403`, `404` |
 
 `User` object:
@@ -509,19 +616,27 @@ It runs `SELECT 1` against the database and returns `503` with
 `password_hash` is never serialised. `POST /api/auth/register` returns a token as well as
 the user so that a new account is signed in immediately.
 
+**`weekly_capacity_hours` validation.** Both `PATCH /api/users/me` and
+`PATCH /api/users/{id}` accept `weekly_capacity_hours` and reject a value `<= 0` or `> 168`
+with `400` and `fields: [{"field": "weekly_capacity_hours", "message": "must be greater than 0 and at most 168"}]`.
+This is the only way to set the denominator of the workload `capacity_ratio` (§7.1); the
+column default is `40.00`. Setting `is_active: false` (admin only) makes every subsequent
+request with that user's token return `401`; the account's memberships, assignments and
+history are kept.
+
 ### 5.3 Workspaces and members — issue #3
 
 | Method | Path | Auth / role | Request | Response | Codes |
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/workspaces` | any authenticated | `{name, description?}` | `Workspace` | `201`, `400`, `401` |
-| `GET` | `/api/workspaces` | any authenticated | `?limit=&offset=` | `{items: [Workspace], total, limit, offset}` — only workspaces the caller belongs to | `200`, `401` |
+| `GET` | `/api/workspaces` | any authenticated | `?limit=&offset=` | `{items: [Workspace], total, limit, offset}` — **only workspaces the caller belongs to, for every user including admins** | `200`, `400`, `401` |
 | `GET` | `/api/workspaces/{id}` | member+ | — | `Workspace` | `200`, `401`, `403`, `404` |
 | `PATCH` | `/api/workspaces/{id}` | owner / manager | `{name?, description?}` | `Workspace` | `200`, `400`, `401`, `403`, `404` |
 | `DELETE` | `/api/workspaces/{id}` | owner | — | — | `204`, `401`, `403`, `404` |
-| `GET` | `/api/workspaces/{id}/members` | member+ | — | `{items: [WorkspaceMember], total}` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/workspaces/{id}/members` | member+ | `?limit=&offset=` | `{items: [WorkspaceMember], total, limit, offset}` | `200`, `400`, `401`, `403`, `404` |
 | `POST` | `/api/workspaces/{id}/members` | owner / manager | `{email, role}` | `WorkspaceMember` | `201`, `400`, `401`, `403`, `404` (no user with that email), `409` (already a member) |
-| `PATCH` | `/api/workspaces/{id}/members/{user_id}` | owner / manager | `{role}` | `WorkspaceMember` | `200`, `400`, `401`, `403`, `404` |
-| `DELETE` | `/api/workspaces/{id}/members/{user_id}` | owner / manager | — | — | `204`, `401`, `403`, `404` (the last `owner` cannot be removed: `409`) |
+| `PATCH` | `/api/workspaces/{id}/members/{user_id}` | owner / manager | `{role}` | `WorkspaceMember` | `200`, `400`, `401`, `403`, `404`, `409` (would remove the last owner) |
+| `DELETE` | `/api/workspaces/{id}/members/{user_id}` | owner / manager | — | — | `204`, `401`, `403`, `404`, `409` (would remove the last owner) |
 
 `Workspace`:
 
@@ -538,8 +653,11 @@ the user so that a new account is signed in immediately.
 }
 ```
 
-`role` is the **caller's** effective role in that workspace, so the UI can hide actions
-without a second request.
+`role` is the **caller's effective workspace role** — always exactly one of `owner`,
+`manager` or `member`, never `"admin"` — so the UI can hide actions without a second
+request. Because `GET /api/workspaces` only ever returns workspaces the caller belongs to,
+`role` is never `null`. A global `project_manager` whose stored membership role is `member`
+sees `"role": "manager"` here (§4).
 
 `WorkspaceMember`:
 
@@ -553,20 +671,36 @@ without a second request.
 }
 ```
 
+`WorkspaceMember.role` is the **stored** membership role, not the effective one, so the
+members panel shows what is actually recorded in `workspace_members`.
+
 Inviting by email requires the invitee to already have a Taskaty account; if no user has
 that email the endpoint returns `404` with `code: "not_found"` and the message
 `"No Taskaty account uses that email address"`.
+
+**Membership rules.**
+
+- `role` on `POST` and `PATCH` must be a `WorkspaceRole` (`400` otherwise).
+- Only an `owner` may grant `owner`, change an `owner`'s role or remove an `owner`; a
+  `manager` gets `403` (§4).
+- **Last-owner protection covers both `PATCH` and `DELETE`.** If the request would leave
+  the workspace with zero `owner` memberships — demoting the only owner, or removing them —
+  the response is `409` with `code: "conflict"` and the message
+  `"A workspace must keep at least one owner"`. The check runs inside the same transaction
+  as the write, so two concurrent demotions cannot both succeed.
+- Removing a member has side effects on that member's work in the workspace; they are
+  listed in §5.12.
 
 ### 5.4 Projects and milestones — issue #3
 
 | Method | Path | Auth / role | Request | Response | Codes |
 | --- | --- | --- | --- | --- | --- |
-| `GET` | `/api/workspaces/{id}/projects` | member+ | `?limit=&offset=` | `{items: [Project], total, limit, offset}` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/workspaces/{id}/projects` | member+ | `?limit=&offset=` | `{items: [Project], total, limit, offset}` | `200`, `400`, `401`, `403`, `404` |
 | `POST` | `/api/workspaces/{id}/projects` | owner / manager | `{name, description?, target_deadline?}` | `Project` | `201`, `400`, `401`, `403`, `404` |
 | `GET` | `/api/projects/{id}` | member+ | — | `Project` **with `milestones`** | `200`, `401`, `403`, `404` |
 | `PATCH` | `/api/projects/{id}` | owner / manager | `{name?, description?, target_deadline?}` | `Project` | `200`, `400`, `401`, `403`, `404` |
 | `DELETE` | `/api/projects/{id}` | owner / manager | — | — | `204`, `401`, `403`, `404` |
-| `GET` | `/api/projects/{id}/milestones` | member+ | — | `{items: [Milestone], total}` ordered by `target_date` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/projects/{id}/milestones` | member+ | `?limit=&offset=` | `{items: [Milestone], total, limit, offset}` ordered by `target_date ASC, created_at ASC` | `200`, `400`, `401`, `403`, `404` |
 | `POST` | `/api/projects/{id}/milestones` | owner / manager | `{title, target_date}` | `Milestone` | `201`, `400`, `401`, `403`, `404` |
 | `PATCH` | `/api/milestones/{id}` | owner / manager | `{title?, target_date?}` | `Milestone` | `200`, `400`, `401`, `403`, `404` |
 | `DELETE` | `/api/milestones/{id}` | owner / manager | — | — | `204`, `401`, `403`, `404` |
@@ -590,7 +724,13 @@ that email the endpoint returns `404` with `code: "not_found"` and the message
 ```
 
 `milestones` is present on `GET /api/projects/{id}` and on `POST`/`PATCH` responses; it is
-omitted from the list endpoint to keep the payload small.
+omitted from the list endpoint to keep the payload small. `GET /api/projects/{id}` embeds
+**all** of the project's milestones, unpaginated, ordered by `target_date ASC`.
+
+**Deleting a milestone** (`DELETE /api/milestones/{id}`, `204`) does **not** delete any
+task. Every task that referenced it keeps existing with `milestone_id` set to `null`
+(`ON DELETE SET NULL`), and the milestone disappears from the project's milestone list and
+from the analytics milestone report. See §5.12.
 
 ### 5.5 Tasks — issue #2
 
@@ -603,7 +743,7 @@ omitted from the list endpoint to keep the payload small.
 | `POST` | `/api/tasks/{id}/dependencies` | member+ | `{depends_on_task_id}` | `TaskDetail` | `201`, `400` (self-dependency, cycle, cross-project), `401`, `403`, `404` |
 | `DELETE` | `/api/tasks/{id}/dependencies/{depends_on_task_id}` | member+ | — | `TaskDetail` | `200`, `401`, `403`, `404` |
 | `POST` | `/api/tasks/{id}/attachments` | member+ | `multipart/form-data`, part `file` | `Attachment` | `201`, `400`, `401`, `403`, `404`, `413` (over `MAX_ATTACHMENT_BYTES`) |
-| `GET` | `/api/tasks/{id}/attachments` | member+ | — | `{items: [Attachment], total}` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/tasks/{id}/attachments` | member+ | `?limit=&offset=` | `{items: [Attachment], total, limit, offset}` | `200`, `400`, `401`, `403`, `404` |
 | `GET` | `/api/attachments/{id}` | member+ | — | `Attachment` | `200`, `401`, `403`, `404` |
 | `GET` | `/api/attachments/{id}/content` | member+ | — | the stored bytes with the recorded `Content-Type` | `200`, `401`, `403`, `404` |
 
@@ -614,7 +754,6 @@ omitted from the list endpoint to keep the payload small.
   "title": "Design the board API",
   "description": "Group tasks by stage, include card metadata",
   "priority": "high",
-  "status": "todo",
   "estimate_hours": 6.0,
   "start_date": "2026-01-06T00:00:00Z",
   "due_date": "2026-01-10T17:00:00Z",
@@ -624,13 +763,26 @@ omitted from the list endpoint to keep the payload small.
 }
 ```
 
-Only `title` is required. `status` defaults to `todo`; `priority` defaults to `medium`.
-`assignee_ids` must all be members of the project's workspace.
+Only `title` is required. `priority` defaults to `medium`. `assignee_ids` must all be
+members of the project's workspace (`400` otherwise).
+
+**`status` is not a field of `TaskCreate`.** Every new task starts in `todo` (issue #1).
+Because request schemas forbid unknown fields, sending `"status"` in a create body returns
+`400` with `code: "validation_error"` and
+`fields: [{"field": "status", "message": "new tasks always start in todo; use PATCH /api/tasks/{id}/status to move a task"}]`.
 
 `TaskUpdate` accepts any subset of `title`, `description`, `priority`, `estimate_hours`,
 `start_date`, `due_date`, `milestone_id`, `assignee_ids` (replaces the whole set),
-`parent_task_id`. `status` is **not** updatable here — it has its own endpoint (§5.6) so
-that transitions are audited and notified.
+`parent_task_id`. **`status` is not accepted here either**: sending it returns `400` with
+`code: "validation_error"` and
+`fields: [{"field": "status", "message": "status is changed with PATCH /api/tasks/{id}/status"}]`.
+The response of a successful `PATCH /api/tasks/{id}` is always the full `TaskDetail` of the
+updated task, with `status` unchanged.
+
+`milestone_id` on both `TaskCreate` and `TaskUpdate` must reference a milestone of the
+task's own project; a milestone from another project (or an unknown id) returns `400` with
+`fields: [{"field": "milestone_id", "message": "milestone does not belong to this project"}]`.
+`milestone_id: null` clears the link.
 
 `TaskDetail`:
 
@@ -654,7 +806,7 @@ that transitions are audited and notified.
   "is_overdue": false,
   "has_blocker": true,
   "assignees": [{ "id": "6f1c…", "display_name": "Ada Lovelace" }],
-  "subtasks": [ { "id": "e6…", "title": "Write the OpenAPI schema", "status": "todo", "priority": "medium", "assignees": [], "due_date": null, "is_overdue": false } ],
+  "subtasks": [ { "id": "e6…", "title": "Write the OpenAPI schema", "status": "todo", "priority": "medium", "due_date": null, "is_overdue": false, "assignees": [] } ],
   "prerequisites": [ { "id": "e1…", "title": "Define the data model", "status": "completed", "priority": "high" } ],
   "dependents": [ { "id": "e9…", "title": "Build the board UI", "status": "todo", "priority": "medium" } ],
   "attachments": [ { "id": "f1…", "filename": "board.png", "content_type": "image/png", "size_bytes": 20480, "created_at": "2026-01-05T08:00:00Z" } ],
@@ -665,9 +817,10 @@ that transitions are audited and notified.
 }
 ```
 
-`subtasks` is nested under the parent (issue #2). `prerequisites` are the tasks this task
-depends on; `dependents` are the tasks that depend on it. `has_blocker` is `true` when the
-task has at least one comment with `is_blocker = true`.
+`subtasks` is nested under the parent (issue #2) and uses the `SubtaskSummary` shape defined
+in §5.6. `prerequisites` are the tasks this task depends on; `dependents` are the tasks
+that depend on it. `has_blocker` is `true` when the task has at least one comment with
+`is_blocker = true`.
 
 `Attachment`:
 
@@ -689,7 +842,7 @@ task has at least one comment with `is_blocker = true`.
 | --- | --- | --- | --- | --- | --- |
 | `PATCH` | `/api/tasks/{id}/status` | member+ | `{status, note?}` | `TaskDetail` | `200`, `400` (unknown status), `401`, `403`, `404` |
 | `GET` | `/api/projects/{id}/board` | member+ | `?milestone_id=&assignee_id=` | `Board` | `200`, `401`, `403`, `404` |
-| `GET` | `/api/projects/{id}/tasks` | member+ | `?view=list\|timeline&sort=due_date\|priority\|status\|created_at&order=asc\|desc&status=&priority=&assignee_id=&milestone_id=&limit=&offset=` | `{items, total, limit, offset}` | `200`, `400` (unknown `view`/`sort`), `401`, `403`, `404` |
+| `GET` | `/api/projects/{id}/tasks` | member+ | `?view=list\|timeline&sort=due_date\|priority\|status\|created_at&order=asc\|desc&status=&priority=&assignee_id=&milestone_id=&limit=&offset=` | `{items: [TaskCard], total, limit, offset}` | `200`, `400` (unknown `view`/`sort`/`order`), `401`, `403`, `404` |
 
 `PATCH /api/tasks/{id}/status` behaviour:
 
@@ -723,18 +876,19 @@ anywhere); the audit trail records the path.
 ```
 
 All four columns are always present, in that order, even when empty. Only top-level tasks
-(`parent_task_id IS NULL`) appear as cards; subtasks are summarised by
-`subtask_count` / `completed_subtask_count`. Cards are ordered by
-`due_date ASC NULLS LAST, priority DESC, created_at ASC`.
+(`parent_task_id IS NULL`) appear as cards; subtasks are carried inside the card's
+`subtasks` array. Cards are ordered by `due_date ASC NULLS LAST, priority DESC, created_at ASC`.
 
-`TaskCard`:
+**`TaskCard` — one shape for the board, the list and the timeline.**
 
 ```json
 {
   "id": "e5…",
+  "project_id": "c3…",
   "title": "Design the board API",
   "status": "in_progress",
   "priority": "high",
+  "start_date": "2026-01-06T00:00:00Z",
   "due_date": "2026-01-10T17:00:00Z",
   "is_overdue": false,
   "assignees": [{ "id": "6f1c…", "display_name": "Ada Lovelace" }],
@@ -744,28 +898,49 @@ All four columns are always present, in that order, even when empty. Only top-le
   "logged_hours": 2.5,
   "subtask_count": 3,
   "completed_subtask_count": 1,
+  "subtasks": [
+    { "id": "e6…", "title": "Write the OpenAPI schema", "status": "todo", "priority": "medium", "due_date": null, "is_overdue": false, "assignees": [] }
+  ],
   "attachment_count": 1,
+  "attachments": [
+    { "id": "f1…", "filename": "board.png", "content_type": "image/png", "size_bytes": 20480, "created_at": "2026-01-05T08:00:00Z" }
+  ],
   "comment_count": 4,
   "has_blocker": true
 }
 ```
 
-`?view=list` returns the same `TaskCard` objects flattened, with `subtasks` inlined, sorted
-by the requested key. `priority` sorts `critical > high > medium > low` (a `CASE`
-expression, not alphabetical). `status` sorts in workflow order
-`todo < in_progress < under_review < completed`. `due_date` sorts `NULLS LAST` for `asc`
-and `NULLS FIRST` for `desc`.
+- `subtasks` is the inlined list of the card's subtasks, each a `SubtaskSummary`
+  (`id`, `title`, `status`, `priority`, `due_date`, `is_overdue`, `assignees`), ordered by
+  `created_at ASC`. `subtask_count` and `completed_subtask_count` are the derived counts
+  (`len(subtasks)` and the number of them with `status = "completed"`).
+- `attachments` is the inlined list of the task's attachments, each
+  `{id, filename, content_type, size_bytes, created_at}`, ordered by `created_at ASC`.
+  `attachment_count` is `len(attachments)`. This is what issue #2's "attachments are listed
+  on the task card" is served from — no second request is needed.
+- `start_date` is never `null`: when the task has no explicit `start_date`, the card
+  carries the UTC date of `created_at` at `00:00:00Z`, so the timeline can place every task
+  on a bar without a special case.
 
-`?view=timeline` returns the same items plus `start_date` (falling back to the UTC date of
-`created_at` when unset) and `due_date`, so the calendar can place each task on a bar. The
-default `view` is `list`.
+**The three views return the same `TaskCard` objects.** `view` changes only the default
+sort order and how the client renders the list; there is no view-specific payload.
+
+| `view` | Default `sort` | Default `order` | Notes |
+| --- | --- | --- | --- |
+| `list` (default) | `due_date` | `asc` | Flat, sortable list. Subtasks are already inlined on each card. |
+| `timeline` | `due_date` | `asc` | Same cards; the client places each one on the calendar from `start_date` → `due_date`. |
+
+`priority` sorts `critical > high > medium > low` (a `CASE` expression, not alphabetical).
+`status` sorts in workflow order `todo < in_progress < under_review < completed`.
+`due_date` sorts `NULLS LAST` for `asc` and `NULLS FIRST` for `desc`. `created_at` sorts
+newest-first when `order=desc`.
 
 ### 5.7 Comments, mentions, blockers and approvals — issue #7
 
 | Method | Path | Auth / role | Request | Response | Codes |
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/tasks/{id}/comments` | member+ | `{body, is_blocker?}` | `Comment` | `201`, `400` (empty or > 5000 chars), `401`, `403`, `404` |
-| `GET` | `/api/tasks/{id}/comments` | member+ | `?limit=&offset=` | `{items: [Comment], total, limit, offset}` **oldest first** | `200`, `401`, `403`, `404` |
+| `GET` | `/api/tasks/{id}/comments` | member+ | `?limit=&offset=` | `{items: [Comment], total, limit, offset}` **oldest first** | `200`, `400`, `401`, `403`, `404` |
 | `POST` | `/api/tasks/{id}/approve` | member+ | `{note?}` | `TaskDetail` | `200`, `401`, `403`, `404`, `409` (task is not `under_review`) |
 
 `Comment`:
@@ -783,13 +958,24 @@ default `view` is `list`.
 ```
 
 **Mention parsing.** The body is scanned with the regular expression
-`(?<![\w@])@([A-Za-z0-9._-]{2,64})`. Each captured handle is matched
-case-insensitively against the workspace members' email local part (`ada` for
-`ada@example.com`) and against their `display_name` with spaces removed
-(`gracehopper` for `Grace Hopper`). A handle that matches no workspace member is ignored
-silently — it is not an error and creates no notification. Each matched member gets one
-`mention` notification per comment (deduplicated within a comment). The author is never
-notified about their own mention.
+`(?<![\w@])@([A-Za-z0-9._-]{2,64})`. Each captured handle is resolved against the members
+of the task's project workspace, **excluding the comment author**, using this rule:
+
+1. A member **matches** the handle when the handle equals, case-insensitively, either the
+   local part of the member's email (`ada` for `ada@example.com`) or the member's
+   `display_name` with all whitespace removed (`gracehopper` for `Grace Hopper`).
+2. The handle resolves to the **set** of all matching members.
+3. If the set is empty, the handle is ignored silently — it is not an error and creates no
+   notification.
+4. If the set has one member, that member is notified.
+5. **If the set has more than one member, every member in the set is notified** — one
+   `mention` notification each — and all of them appear in `Comment.mentions`. No member is
+   ever picked arbitrarily and the outcome does not depend on row order.
+
+A member is notified **at most once per comment**, even if they are mentioned several times
+or matched by several different handles. The author is never notified about their own
+mention. Mentions are resolved once, at comment-creation time, and stored in
+`comment_mentions`, so later membership changes never rewrite the history of a comment.
 
 **Plain-text rendering.** Comment bodies are stored verbatim and returned as JSON strings.
 The frontend renders them as text nodes (React escapes by default) — never with
@@ -811,7 +997,7 @@ the task's assignees and creator with `approval_recorded`.
 | Method | Path | Auth / role | Request | Response | Codes |
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/tasks/{id}/time-entries` | member+ | `{hours, entry_date?, note?}` | `TimeEntry` | `201`, `400` (`hours <= 0`, `hours > 24`, bad date), `401`, `403`, `404` |
-| `GET` | `/api/tasks/{id}/time-entries` | member+ | `?limit=&offset=` | `{items: [TimeEntry], total, total_hours}` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/tasks/{id}/time-entries` | member+ | `?limit=&offset=` | `{items: [TimeEntry], total, limit, offset, total_hours}` | `200`, `400`, `401`, `403`, `404` |
 | `DELETE` | `/api/time-entries/{id}` | owner of the entry, or workspace owner/manager | — | — | `204`, `401`, `403`, `404` |
 | `POST` | `/api/tasks/{id}/timer/start` | member+ | — | `Timer` | `201`, `401`, `403`, `404` |
 | `POST` | `/api/tasks/{id}/timer/stop` | member+ | — | `{timer, time_entry}` | `200`, `401`, `403`, `404`, `409` (no running timer for this task) |
@@ -841,9 +1027,16 @@ the task's assignees and creator with `approval_recorded`.
   "user_id": "6f1c…",
   "started_at": "2026-01-06T09:00:00Z",
   "stopped_at": null,
-  "elapsed_seconds": 1840
+  "elapsed_seconds": 1840,
+  "stopped_previous": false
 }
 ```
+
+`stopped_previous` is a boolean that is part of the `Timer` object everywhere it is
+returned. It is `true` **only** on the `Timer` returned by `POST /api/tasks/{id}/timer/start`
+when that call stopped a previously running timer for the caller; it is `false` on
+`GET /api/timers/active`, on the `timer` inside the `POST /api/tasks/{id}/timer/stop`
+response, and on a start that had no previous timer to stop.
 
 **Timer rules.**
 
@@ -851,11 +1044,11 @@ the task's assignees and creator with `approval_recorded`.
   `stopped_at IS NULL`).
 - `POST /api/tasks/{id}/timer/start` while the caller already has a running timer **stops
   the previous timer first** — creating its `time_entry` with the elapsed duration — and
-  then starts the new one. The response includes `"stopped_previous": true` in that case.
-  This satisfies "starting a second timer for the same user stops or rejects the first"
-  without losing recorded effort.
+  then starts the new one. The response then carries `"stopped_previous": true`. This
+  satisfies "starting a second timer for the same user stops or rejects the first" without
+  losing recorded effort.
 - `POST /api/tasks/{id}/timer/stop` computes
-  `hours = round(elapsed_seconds / 3600, 2)`, with a floor of `0.01` so that a timer
+  `hours = round_half_up(elapsed_seconds / 3600, 2)`, with a floor of `0.01` so that a timer
   stopped after a few seconds still produces a valid entry, and writes a `time_entry` with
   `source = "timer"` and `entry_date` = the UTC date the timer started.
 - `total_hours` on `GET /api/tasks/{id}/time-entries` is the sum of `hours` over **all**
@@ -865,7 +1058,7 @@ the task's assignees and creator with `approval_recorded`.
 
 | Method | Path | Auth / role | Request | Response | Codes |
 | --- | --- | --- | --- | --- | --- |
-| `GET` | `/api/notifications` | any authenticated | `?unread_only=true\|false&limit=&offset=` | `{items: [Notification], total, unread_count, limit, offset}` **newest first** | `200`, `401` |
+| `GET` | `/api/notifications` | any authenticated | `?unread_only=true\|false&limit=&offset=` | `{items: [Notification], total, unread_count, limit, offset}` **newest first** | `200`, `400`, `401` |
 | `POST` | `/api/notifications/{id}/read` | owner of the notification | — | `Notification` | `200`, `401`, `404` (not the caller's) |
 | `POST` | `/api/notifications/read-all` | any authenticated | — | `{updated: 7}` | `200`, `401` |
 
@@ -884,21 +1077,22 @@ the task's assignees and creator with `approval_recorded`.
 }
 ```
 
-`POST /api/notifications/{id}/read` is idempotent: marking an already-read notification
-returns `200` with the existing `read_at`.
+`unread_count` is the number of unread notifications for the caller across the whole
+filtered set, not just the page. `POST /api/notifications/{id}/read` is idempotent: marking
+already-read notification returns `200` with the existing `read_at`.
 
 ### 5.10 Analytics and reports — issue #8
 
-All four endpoints require workspace `owner`, `manager` or global `admin`; a plain `member`
+All four endpoints require effective workspace role `owner` or `manager`; a plain `member`
 gets `403`. Every query is scoped by `project_id` and joins through
 `projects.workspace_id`, so data from another workspace can never appear in the response.
 
 | Method | Path | Auth / role | Request | Response | Codes |
 | --- | --- | --- | --- | --- | --- |
-| `GET` | `/api/projects/{id}/analytics/workload` | owner / manager / admin | — | `WorkloadReport` | `200`, `401`, `403`, `404` |
-| `GET` | `/api/projects/{id}/analytics/velocity` | owner / manager / admin | `?period=day\|week\|month&buckets=` | `VelocityReport` | `200`, `400` (bad period), `401`, `403`, `404` |
-| `GET` | `/api/projects/{id}/analytics/milestones` | owner / manager / admin | — | `MilestoneReport` | `200`, `401`, `403`, `404` |
-| `GET` | `/api/projects/{id}/reports/status` | owner / manager / admin | `?format=json\|csv&since=&until=` | `StatusReport` or `text/csv` | `200`, `400`, `401`, `403`, `404` |
+| `GET` | `/api/projects/{id}/analytics/workload` | owner / manager | — | `WorkloadReport` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/projects/{id}/analytics/velocity` | owner / manager | `?period=day\|week\|month&buckets=` | `VelocityReport` | `200`, `400` (bad period or bucket count), `401`, `403`, `404` |
+| `GET` | `/api/projects/{id}/analytics/milestones` | owner / manager | — | `MilestoneReport` | `200`, `401`, `403`, `404` |
+| `GET` | `/api/projects/{id}/reports/status` | owner / manager | `?format=json\|csv&since=&until=` | `StatusReport` or `text/csv` | `200`, `400`, `401`, `403`, `404` |
 
 The exact shapes and the maths are in §7.
 
@@ -911,6 +1105,22 @@ The exact shapes and the maths are in §7.
 This endpoint runs the same sweep as the scheduled job, synchronously, and is what the
 acceptance tests use to prove the reminder, overdue and idempotency criteria without
 waiting for the scheduler.
+
+### 5.12 Deletion and removal side effects
+
+Every destructive operation has a defined, deterministic effect on the rows and files that
+depend on it. Nothing is left dangling and no orphan file is left on disk.
+
+| Operation | Effect |
+| --- | --- |
+| `DELETE /api/milestones/{id}` | The milestone row is deleted. **No task is deleted.** Every task that referenced it keeps existing with `milestone_id = null` (`ON DELETE SET NULL`). The milestone disappears from `GET /api/projects/{id}`, from `GET /api/projects/{id}/milestones` and from the analytics milestone report. |
+| `DELETE /api/tasks/{id}` (a parent task) | The task **and all of its subtasks** are deleted (`parent_task_id` FK is `ON DELETE CASCADE`). For each deleted task, its `task_assignees`, `task_dependencies` (in both directions), `task_attachments`, `comments` (and their `comment_mentions`), `time_entries`, `timers`, `task_status_changes` and `task_approvals` rows are deleted by cascade. The stored attachment files are removed from `ATTACHMENT_DIR`. Notifications that pointed at the deleted tasks are **kept** with `task_id = null` (`ON DELETE SET NULL`), so the notification history is not rewritten. Returns `204`. |
+| `DELETE /api/tasks/{id}` (a subtask) | Only that subtask and its own dependents-by-cascade rows are deleted; the parent task is untouched. |
+| `DELETE /api/projects/{id}` | Cascades to the project's milestones, tasks (and everything under them, as above) and their attachment files. Notifications that pointed at the project or its tasks are kept with `project_id = null` / `task_id = null`. Returns `204`. |
+| `DELETE /api/workspaces/{id}` | Cascades to `workspace_members`, the workspace's projects, and everything under them, plus their attachment files. Notifications are kept with `project_id = null` / `task_id = null`. Returns `204`. |
+| `DELETE /api/workspaces/{id}/members/{user_id}` | The membership row is deleted. In addition: (a) the removed user's `task_assignees` rows **for tasks in that workspace's projects** are deleted, so they are no longer assigned to work they cannot see; (b) any running timer the user has on a task in that workspace is stopped and converted into a `time_entry` with `source = "timer"`, so no effort is lost and no orphan running timer remains; (c) their existing `time_entries`, `comments`, `task_attachments`, `task_status_changes` and `task_approvals` rows are **kept** — they are history; (d) their notifications are kept; (e) the user account itself is not deleted and their memberships in other workspaces are untouched. Returns `204`. |
+| `DELETE /api/time-entries/{id}` | Only the entry is deleted; the task's `logged_hours` totals and the analytics recompute on the next read. Returns `204`. |
+| `PATCH /api/users/{id}` with `is_active: false` | The user can no longer authenticate (`401` on every request with their token). Their memberships, assignments, time entries and comments are kept. |
 
 ---
 
@@ -939,10 +1149,11 @@ screen. The velocity chart has a day/week/month switch that refetches with the n
 `period`. The status report panel has a "Download CSV" button that requests
 `/api/projects/{id}/reports/status?format=csv` and triggers a download of the returned blob.
 
-**Role-aware UI.** `useAuth()` exposes the caller's effective role per workspace (from
-`Workspace.role`). `<RoleGate min="manager">` hides or disables actions the role does not
-allow. This is a convenience only: the API enforces the same rules, and a `403` is caught
-by the API client and surfaced as a readable message rather than a crash.
+**Role-aware UI.** `useAuth()` exposes the caller's effective workspace role (from
+`Workspace.role`, which is always `owner`, `manager` or `member`). `<RoleGate min="manager">`
+hides or disables actions the role does not allow. This is a convenience only: the API
+enforces the same rules, and a `403` is caught by the API client and surfaced as a readable
+message rather than a crash.
 
 ---
 
@@ -951,6 +1162,23 @@ by the API client and surfaced as a readable message rather than a crash.
 All analytics are computed in SQL where possible and in Python for the weighted milestone
 maths. Every query filters `tasks.project_id = :project_id`; the project is resolved
 through the caller's workspace membership before any aggregation runs.
+
+**Rounding and thresholds.** Every derived number is rounded with `ROUND_HALF_UP`
+(`Decimal(x).quantize(Decimal(1).scaleb(-n), rounding=ROUND_HALF_UP)`) to the precision
+stated below, and every threshold comparison is evaluated on the **rounded value that the
+API returns**. A client therefore never sees `capacity_ratio: 1.00` with
+`over_capacity: true`, or `completion_percent: 100.0` with `is_overdue: true`.
+
+**Day arithmetic.** `days_overdue` and `days_until_due` are whole-day differences between
+**UTC calendar dates**, computed against the request's `now` (or the job's `now`):
+
+```
+days_overdue    = max(0, (now_utc.date() - due_date_utc.date()).days)
+days_until_due  = max(0, (due_date_utc.date() - now_utc.date()).days)
+```
+
+Both are integers. A task due today has `days_until_due = 0`; a task that went overdue
+earlier today has `days_overdue = 0`; a task due yesterday has `days_overdue = 1`.
 
 ### 7.1 Workload — `GET /api/projects/{id}/analytics/workload`
 
@@ -963,9 +1191,9 @@ can see who is idle):
 | `assigned_estimated_hours` | `SUM(COALESCE(estimate_hours, 0))` over the same active tasks. |
 | `logged_hours` | `SUM(time_entries.hours)` over the same active tasks, for entries by that member. |
 | `remaining_estimated_hours` | `MAX(assigned_estimated_hours - logged_hours, 0)`. |
-| `weekly_capacity_hours` | `users.weekly_capacity_hours` (default `40.00`). |
-| **`capacity_ratio`** | `assigned_estimated_hours / weekly_capacity_hours`, rounded to 2 decimals. `0.0` when the member has no active tasks. |
-| `over_capacity` | `capacity_ratio > 1.0`. |
+| `weekly_capacity_hours` | `users.weekly_capacity_hours` (default `40.00`, always `> 0` by column constraint). |
+| **`capacity_ratio`** | `round_half_up(assigned_estimated_hours / weekly_capacity_hours, 2)`. `0.0` when the member has no active tasks. |
+| `over_capacity` | `capacity_ratio > 1.0`, evaluated on the **rounded** `capacity_ratio`. |
 | `upcoming_deadlines` | Up to 5 active tasks assigned to the member with `due_date` between `now` and `now + UPCOMING_DEADLINE_DAYS` (default 7), ordered by `due_date ASC`. Each entry carries `task_id`, `title`, `due_date`, `priority`, `status`, `days_until_due`. |
 
 `capacity_ratio` is a **point-in-time load measure**: it compares the total estimated
@@ -973,6 +1201,12 @@ effort currently assigned to a person against one week of their capacity. It is 
 windowed to the current calendar week, because a task due in three weeks still consumes
 capacity today. A ratio above `1.0` means the person is committed beyond one week of
 capacity and the dashboard shows an over-capacity indicator.
+
+The denominator is guaranteed non-zero: `users.weekly_capacity_hours` carries a
+`CHECK (weekly_capacity_hours > 0 AND weekly_capacity_hours <= 168)` constraint and both
+endpoints that write it (`PATCH /api/users/me`, `PATCH /api/users/{id}`) reject a value
+`<= 0` or `> 168` with `400` (§5.2). There is therefore no division-by-zero path and no
+special case for a zero capacity.
 
 Members are ordered by `capacity_ratio DESC, display_name ASC`.
 
@@ -1031,7 +1265,7 @@ with the current bucket, so the last bucket is partial.
 
 **Project totals.** `completed_total` is the number of tasks completed inside the whole
 window; `pending_total` is the number of tasks open at the end of the last bucket;
-`average_completed_per_bucket` is `completed_total / bucket_count`, rounded to 2 decimals.
+`average_completed_per_bucket` is `round_half_up(completed_total / bucket_count, 2)`.
 
 **Per-member series.** The same computation, restricted to tasks assigned to that member.
 A task with several assignees contributes to each assignee's series, so the member series
@@ -1081,7 +1315,7 @@ reserved for actually finishing it. A completed task always scores its full weig
 regardless of how many hours were logged.
 
 ```
-completion_percent = round( 100 * Σ(weight(t) * progress(t)) / Σ(weight(t)), 1 )
+completion_percent = round_half_up( 100 * Σ(weight(t) * progress(t)) / Σ(weight(t)), 1 )
 ```
 
 `completion_percent` is `0.0` when the milestone has no tasks. `weighted_progress` is the
@@ -1110,8 +1344,12 @@ the dashboard can show the underlying numbers.
 }
 ```
 
-`is_overdue` is `true` when `target_date < now` and `completion_percent < 100`. Milestones
-are returned ordered by `target_date ASC`.
+**`is_overdue` threshold.** `is_overdue` is `true` when **both** `target_date < now` **and**
+`completion_percent < 100.0`, where `completion_percent` is the **rounded, serialised**
+value (1 decimal place). A milestone whose unrounded progress is `99.96` rounds to `100.0`
+and is therefore **not** overdue; a milestone at `99.9` is. This keeps the flag consistent
+with the number the dashboard displays. Milestones are returned ordered by
+`target_date ASC`.
 
 ### 7.4 Status report — `GET /api/projects/{id}/reports/status`
 
@@ -1121,7 +1359,7 @@ Query parameters: `since` and `until` (ISO-8601 dates, both optional). Defaults:
 
 - **`completed`** — tasks with `status = 'completed'` and `completed_at` inside the window.
 - **`delayed`** — tasks with `status != 'completed'` and `due_date < now`, ordered by
-  `due_date ASC`, each with `days_overdue`.
+  `due_date ASC`, each with `days_overdue` (formula in §7).
 - **`blockers`** — comments with `is_blocker = true` created inside the window on tasks
   that are not `completed`, ordered newest first.
 
@@ -1150,24 +1388,51 @@ Query parameters: `since` and `until` (ISO-8601 dates, both optional). Defaults:
 }
 ```
 
-**CSV export.** `?format=csv` returns the same report as `text/csv; charset=utf-8` with
+#### CSV export
+
+`?format=csv` returns the same report as `text/csv; charset=utf-8` with
 
 ```
 Content-Disposition: attachment; filename="taskaty-status-<project-slug>-<YYYY-MM-DD>.csv"
 ```
 
-The header row is fixed:
+**`<project-slug>`** is derived from the project name: lower-case it, replace every run of
+characters outside `[a-z0-9]` with a single `-`, strip leading and trailing `-`, truncate to
+60 characters, and use `project` if the result is empty. `Q1 Platform` → `q1-platform`;
+`R&D / 2026` → `r-d-2026`. `<YYYY-MM-DD>` is the UTC date of `generated_at`.
+
+The header row is fixed and every column is defined for every row type:
 
 ```
 section,task_id,title,status,priority,assignees,due_date,completed_at,estimate_hours,logged_hours,milestone,detail
 ```
 
-One row per item, `section` ∈ `completed` | `delayed` | `blocker`. `assignees` is a
-`;`-separated list. `detail` carries `days_overdue` for delayed rows and the comment body
-for blocker rows. Fields containing a comma, quote or newline are quoted per RFC 4180 with
-`"` doubled. Rows are emitted in the order completed → delayed → blocker, each section
-sorted as in the JSON. The file starts with a UTF-8 BOM so spreadsheet tools detect the
-encoding.
+| Column | `completed` row | `delayed` row | `blocker` row |
+| --- | --- | --- | --- |
+| `section` | `completed` | `delayed` | `blocker` |
+| `task_id` | the task's id | the task's id | the id of the task the comment belongs to |
+| `title` | the task's title | the task's title | the title of the task the comment belongs to |
+| `status` | `completed` | the task's current status | the current status of the task the comment belongs to |
+| `priority` | the task's priority | the task's priority | the priority of the task the comment belongs to |
+| `assignees` | `;`-separated display names of the task's assignees, ordered by `display_name ASC` | same | same |
+| `due_date` | the task's `due_date` (ISO-8601 UTC) or empty | the task's `due_date` | the task's `due_date` or empty |
+| `completed_at` | the task's `completed_at` | empty | empty (a blocker row is only emitted for a task that is not `completed`) |
+| `estimate_hours` | the task's `estimate_hours` to 2 decimals, or empty | same | same |
+| `logged_hours` | the task's total logged hours to 2 decimals (`0.00` when none) | same | same |
+| `milestone` | the task's milestone title, or empty | same | same |
+| `detail` | empty | `days_overdue` as an integer, e.g. `2` | the comment body |
+
+Formatting rules:
+
+- An undefined value is an **empty string**, never the literal `null`.
+- Dates are ISO-8601 UTC with a `Z` suffix (`2026-01-04T17:00:00Z`).
+- Hours use `.` as the decimal separator, exactly 2 decimals, no thousands separator.
+- `assignees` is `;`-separated with no spaces around the separator.
+- Fields containing a comma, a double quote or a newline are quoted per RFC 4180 with `"`
+  doubled.
+- Rows are emitted in the order completed → delayed → blocker, each section sorted as in
+  the JSON.
+- The file starts with a UTF-8 BOM so spreadsheet tools detect the encoding.
 
 ---
 
@@ -1197,21 +1462,27 @@ cleared by the task write path, so the flag never goes stale.
 
 ### 8.2 Idempotency rule
 
-Every notification the job creates carries a deterministic `dedupe_key`:
+Every notification the job creates carries a deterministic, **recipient-scoped**
+`dedupe_key`:
 
 ```
-deadline_reminder:{task_id}:{run_date}
-overdue:{task_id}:{run_date}
+deadline_reminder:{task_id}:{user_id}:{run_date}
+overdue:{task_id}:{user_id}:{run_date}
 ```
 
-where `run_date` is the UTC calendar date of the run (`now.date().isoformat()`), and
-`notifications.dedupe_key` has a **UNIQUE** index. Inserts go through
-`INSERT … ON CONFLICT (dedupe_key) DO NOTHING` (SQLite: `INSERT OR IGNORE`), so:
+where `user_id` is the **recipient** of that notification and `run_date` is the UTC calendar
+date of the run (`now.date().isoformat()`). `notifications.dedupe_key` has a **UNIQUE**
+index, and inserts go through `INSERT … ON CONFLICT (dedupe_key) DO NOTHING` (SQLite:
+`INSERT OR IGNORE`), so:
 
-- Running the job twice on the same day creates **no duplicate notifications** for the
-  same task and day — the second run reports them in `skipped_duplicates`.
-- A task that stays overdue produces one new notification per day, which is the intended
-  daily nudge rather than a bug.
+- **Every recipient gets their own notification.** A task with three assignees produces
+  three `deadline_reminder` rows with three distinct keys; a workspace with two owners and
+  one manager produces three `overdue` rows. The UNIQUE index never collapses recipients
+  into one.
+- Running the job twice on the same day creates **no duplicate notifications** for the same
+  task, recipient and day — the second run reports them in `skipped_duplicates`.
+- A task that stays overdue produces one new notification per recipient per day, which is
+  the intended daily nudge rather than a bug.
 - The rule holds across replicas and across a restart, because it is enforced by the
   database, not by in-process state.
 
@@ -1229,6 +1500,9 @@ idempotent.
   "ran_at": "2026-01-06T09:00:00Z"
 }
 ```
+
+`reminders_created` and `overdue_notifications_created` count **rows actually inserted**;
+`skipped_duplicates` counts the inserts the UNIQUE index rejected.
 
 ### 8.3 Scheduling
 
@@ -1315,6 +1589,7 @@ taskaty/
 ├── frontend/                     # React + TypeScript + Vite
 │   ├── index.html
 │   ├── package.json
+│   ├── package-lock.json         # committed; `npm ci` in CI and in the Dockerfile requires it
 │   ├── tsconfig.json
 │   ├── vite.config.ts
 │   ├── vitest.config.ts
@@ -1348,7 +1623,7 @@ taskaty/
 │       ├── conftest.py
 │       └── test_scenarios.py
 ├── scripts/
-│   ├── test                      # runs every suite (see §11)
+│   ├── test                      # runs every suite (see §11.3)
 │   └── dev.sh                    # local dev: API + Vite dev server
 ├── docs/
 │   └── architecture.md           # this document
@@ -1363,6 +1638,12 @@ taskaty/
     ├── ci.yml
     └── cd.yml
 ```
+
+**`frontend/package-lock.json` is committed and must stay in sync with
+`frontend/package.json`.** Both `scripts/test` and the Dockerfile's frontend stage run
+`npm ci`, which fails outright if the lockfile is missing or out of date. Regenerate it
+with `npm --prefix frontend install` whenever a dependency changes, and commit it in the
+same change.
 
 **Where work happens.** Backend endpoints, services, models and migrations live in `app/`
 and `migrations/`. The web client lives in `frontend/`. Every test — backend, frontend and
@@ -1434,7 +1715,8 @@ It performs these steps in order, and stops at the first failure:
    `TASKATY_SKIP_INSTALL=1`. This makes the script self-sufficient: it works on a bare
    GitHub runner with no prior setup step.
 2. **Bootstrap the frontend dependencies.** If `frontend/node_modules` is missing, run
-   `npm --prefix frontend ci --no-audit --no-fund`.
+   `npm --prefix frontend ci --no-audit --no-fund` (which requires the committed
+   `frontend/package-lock.json`, §10).
 3. **Backend tests** — `.venv/bin/python -m pytest tests/backend -q`.
 4. **Acceptance tests** — `.venv/bin/python -m pytest tests/acceptance -q`.
 5. **Frontend type check** — `npm --prefix frontend run typecheck` (`tsc --noEmit`).
@@ -1449,10 +1731,30 @@ TASKATY_SECRET_KEY=test-secret-key-not-for-production
 ALERT_SCHEDULER_ENABLED=false
 ```
 
-**No network and no external services.** Every test creates its own SQLite database (a
-`tmp_path` file for the API and acceptance suites, an in-memory database for pure unit
-tests) and drops it afterwards. The frontend tests run in jsdom with the API client mocked
-at the `fetch` boundary. Nothing binds a port, nothing calls out.
+**One database URL, used by every fixture.** `DATABASE_URL` is
+`sqlite+pysqlite:///:memory:` and the fixtures use exactly that URL — there is no second,
+file-based database anywhere in the suite. `tests/conftest.py` reads `DATABASE_URL` from
+the environment and, for **each test**, builds a fresh engine with
+
+```python
+create_engine(
+    os.environ["DATABASE_URL"],
+    poolclass=StaticPool,
+    connect_args={"check_same_thread": False},
+)
+```
+
+`StaticPool` keeps a single connection alive for the lifetime of the engine, so the whole
+test — the FastAPI app, the service layer and the direct `db` session — sees the same
+in-memory database, and disposing the engine at the end of the test discards it. Each test
+therefore gets a private, empty database, tests can run in any order and in parallel
+(`pytest -n auto` is safe), and **no `.db` file is ever written to the repository**.
+
+The only filesystem path a test touches is `ATTACHMENT_DIR`, which the fixture points at a
+`tmp_path` directory so uploads are isolated and cleaned up automatically.
+
+**No network and no external services.** Nothing binds a port, nothing calls out. The
+frontend tests run in jsdom with the API client mocked at the `fetch` boundary.
 
 ### 11.4 Testing strategy
 
@@ -1464,17 +1766,18 @@ at the `fetch` boundary. Nothing binds a port, nothing calls out.
 
 **Fixtures.** `tests/conftest.py` provides:
 
-- `app` — a fresh `create_app()` bound to a temporary SQLite file, with the alert scheduler
-  disabled.
+- `app` — a fresh `create_app(settings=…)` bound to the per-test in-memory engine, with the
+  alert scheduler disabled.
 - `client` — an `httpx.Client` over `ASGITransport` for that app.
-- `db` — a session for direct assertions on rows the API does not expose.
+- `db` — a session on the same engine, for direct assertions on rows the API does not
+  expose.
 - `make_user(email, role, password)` / `auth_headers(user)` — register a user and return
   ready-to-use `Authorization` headers.
 - `workspace_with_project` — a workspace, a project, a milestone and two members, the
   starting point for most tests.
 
-**Test data isolation.** Each test gets its own database file, so tests can run in any
-order and in parallel (`pytest -n auto` is safe).
+**Test data isolation.** Each test gets its own engine and therefore its own in-memory
+database, so tests can run in any order and in parallel.
 
 **Frontend test setup.** `tests/frontend/setup.ts` registers `@testing-library/jest-dom`
 matchers and installs a `fetch` mock helper. Drag-and-drop is exercised through
@@ -1559,10 +1862,84 @@ proven.
 
 ### 12.3 CD (`.github/workflows/cd.yml`)
 
-On a published release (or manual dispatch), `cd.yml` logs in to GHCR, builds the image,
-pushes `ghcr.io/futurxcompany/taskaty:<tag>` and `:latest`, then starts the published image
-and waits for it to report healthy — the same check as CI, against the artefact that was
-actually published.
+Issue #11 requires that **pushing a version tag publishes the image and creates the
+release**. The current `cd.yml` triggers on `release: published`, which is the wrong
+direction — the release has to be the *result* of the tag push, not its precondition. The
+CD workflow is therefore specified as:
+
+```yaml
+name: CD
+
+on:
+  push:
+    tags: ['v*.*.*']          # v1.0.0, v1.2.3, v2.0.0-rc.1
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to publish'
+        required: true
+
+permissions:
+  contents: write             # create the GitHub Release
+  packages: write             # push to GHCR
+
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # full history so the release notes can be generated
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Tests
+        run: bash scripts/test
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"
+      - name: Verify the published image
+        run: |                       # same health wait as ci.yml, against the pushed tag
+          ...
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --generate-notes --title "Taskaty $TAG" \
+              --notes "Container image: ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+```
+
+The flow, in order:
+
+1. **Trigger.** Pushing a tag matching `v*.*.*` starts the workflow. `workflow_dispatch`
+   with an explicit `tag` input re-runs delivery for an existing tag.
+2. **Gate.** `bash scripts/test` runs first, so a tag that does not pass the full suite
+   never produces an image or a release.
+3. **Publish.** The image is built and pushed to `ghcr.io/futurxcompany/taskaty` with two
+   tags: the version tag and `latest`.
+4. **Verify.** The pushed image is started and must report `healthy` through its
+   `HEALTHCHECK`, exactly as in CI — the artefact that was published is the one that is
+   checked.
+5. **Release.** `gh release create` creates the GitHub Release for the tag with
+   auto-generated notes and the image reference. The step is idempotent: if a release for
+   the tag already exists (`gh release view` succeeds) it is left alone, so re-running the
+   workflow does not fail.
+
+`permissions: contents: write` is what allows the workflow to create the release with the
+default `GITHUB_TOKEN`; `packages: write` allows the GHCR push.
 
 ### 12.4 Versioning
 
