@@ -26,12 +26,12 @@ from ..models import (
     User,
     Workspace,
     WorkspaceMember,
-    WorkspaceRole,
 )
 from ..models.base import as_utc, iso_utc, utcnow
 from . import notifications as notification_service
 from .attachments import delete_attachment_files, serialize_attachment_summary
 from .events import publish
+from .rbac import workspace_manager_ids
 
 MAX_ESTIMATE_HOURS = Decimal("9999.99")
 
@@ -107,17 +107,6 @@ def compute_overdue(task: Task, now: datetime) -> bool:
 def assignee_ids_for(session: Session, task_id: uuid.UUID) -> list[uuid.UUID]:
     return list(
         session.scalars(select(TaskAssignee.user_id).where(TaskAssignee.task_id == task_id)).all()
-    )
-
-
-def workspace_manager_ids(session: Session, workspace_id: uuid.UUID) -> list[uuid.UUID]:
-    return list(
-        session.scalars(
-            select(WorkspaceMember.user_id).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.role.in_([WorkspaceRole.OWNER, WorkspaceRole.MANAGER]),
-            )
-        ).all()
     )
 
 
@@ -342,9 +331,10 @@ def apply_status_change(
 ) -> Task:
     now = now or utcnow()
     from_status = task.status
-    if from_status == new_status:
-        return task
+    changed = from_status != new_status
 
+    # Every call is audited, including one that re-asserts the current stage
+    # (docs/architecture.md 5.6 step 2).
     session.add(
         TaskStatusChange(
             task_id=task.id,
@@ -356,16 +346,17 @@ def apply_status_change(
         )
     )
     task.status = new_status
-    if new_status == TaskStatus.COMPLETED:
-        task.completed_at = now
-        task.completed_by = actor.id
-    elif from_status == TaskStatus.COMPLETED:
-        task.completed_at = None
-        task.completed_by = None
+    if changed:
+        if new_status == TaskStatus.COMPLETED:
+            task.completed_at = now
+            task.completed_by = actor.id
+        elif from_status == TaskStatus.COMPLETED:
+            task.completed_at = None
+            task.completed_by = None
     task.is_overdue = compute_overdue(task, now)
     task.updated_at = now
 
-    if new_status == TaskStatus.UNDER_REVIEW:
+    if changed and new_status == TaskStatus.UNDER_REVIEW:
         recipients = set(assignee_ids_for(session, task.id))
         recipients.update(workspace_manager_ids(session, workspace.id))
         notification_service.notify_users(
