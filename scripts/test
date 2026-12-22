@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Runs every Taskaty test suite. Exits non-zero if any test fails.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+if [ ! -d .venv ]; then
+  python3 -m venv .venv
+fi
+
+if [ "${TASKATY_SKIP_INSTALL:-0}" != "1" ]; then
+  .venv/bin/python -m pip install --quiet -r requirements-dev.txt
+fi
+
+export TASKATY_ENV=test
+export DATABASE_URL="sqlite+pysqlite:///:memory:"
+export TASKATY_SECRET_KEY="test-secret-key-not-for-production"
+export ALERT_SCHEDULER_ENABLED=false
+
+.venv/bin/python -m pytest tests/backend -q
+
+if [ -d tests/acceptance ]; then
+  .venv/bin/python -m pytest tests/acceptance -q
+fi
+
+if [ -f frontend/package.json ]; then
+  if [ ! -d frontend/node_modules ]; then
+    npm --prefix frontend ci --no-audit --no-fund
+  fi
+  npm --prefix frontend run typecheck
+  npm --prefix frontend run test:ui
+fi
