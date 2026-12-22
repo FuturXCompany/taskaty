@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import type { BoardData, Project, TaskCardData, TaskDetail } from '../../frontend/src/api/types'
 import { ToastProvider } from '../../frontend/src/components/ui/Toast'
@@ -138,13 +138,21 @@ function renderProject() {
   )
 }
 
-/** Picks a card up with Space, moves it one column right, and drops it. */
-function dragCardOneColumnRight(title: string) {
+/**
+ * Picks a card up with Space, moves it one column right, and drops it. Every
+ * key event targets the focused drag handle, exactly as a keyboard user would,
+ * and the pending work is flushed between presses so the drag sensor is in
+ * place before the next key arrives.
+ */
+async function dragCardOneColumnRight(title: string) {
   const handle = screen.getByRole('button', { name: `Move ${title}` })
   handle.focus()
   fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-  fireEvent.keyDown(document, { code: 'ArrowRight', key: 'ArrowRight' })
-  fireEvent.keyDown(document, { code: 'Space', key: ' ' })
+  await act(async () => {})
+  fireEvent.keyDown(handle, { code: 'ArrowRight', key: 'ArrowRight' })
+  await act(async () => {})
+  fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
+  await act(async () => {})
 }
 
 describe('project board', () => {
@@ -184,7 +192,7 @@ describe('project board', () => {
     renderProject()
     await screen.findByText('Design the board API')
 
-    dragCardOneColumnRight('Design the board API')
+    await dragCardOneColumnRight('Design the board API')
 
     await waitFor(() => {
       const patch = calls.find((call) => call.url === '/api/tasks/task-1/status')
@@ -212,7 +220,7 @@ describe('project board', () => {
     renderProject()
     await screen.findByText('Design the board API')
 
-    dragCardOneColumnRight('Design the board API')
+    await dragCardOneColumnRight('Design the board API')
 
     expect(await screen.findByText('The task could not be moved.')).toBeInTheDocument()
 
