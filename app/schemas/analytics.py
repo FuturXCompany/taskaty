@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pydantic import ConfigDict, Field
+
 from app.models.enums import TaskPriority, TaskStatus, WorkspaceRole
 
 from .common import ResponseModel
@@ -59,10 +61,12 @@ class VelocityMemberOut(ResponseModel):
 
 
 class VelocityReportOut(ResponseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     project_id: str
     period: str
-    from_date: str = ""
-    to_date: str = ""
+    from_: str = Field(alias="from")
+    to: str
     buckets: list[VelocityBucketOut]
     project: VelocityProjectOut
     members: list[VelocityMemberOut]
