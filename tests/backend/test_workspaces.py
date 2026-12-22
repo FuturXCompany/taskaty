@@ -375,6 +375,60 @@ async def test_project_and_milestone_crud(client, workspace_with_project):
     assert (await client.get(f"/api/projects/{project['id']}", headers=owner.headers)).status_code == 404
 
 
+async def test_milestones_are_ordered_by_target_date(client, workspace_with_project):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+
+    # The fixture already created "Beta" for 2026-06-30; these two are created out of
+    # order so the response order can only come from the sort.
+    for title, target_date in (
+        ("Launch", "2026-09-01T00:00:00Z"),
+        ("Alpha", "2026-03-01T00:00:00Z"),
+    ):
+        created = await client.post(
+            f"/api/projects/{project_id}/milestones",
+            json={"title": title, "target_date": target_date},
+            headers=owner.headers,
+        )
+        assert created.status_code == 201, created.text
+
+    listed = await client.get(f"/api/projects/{project_id}/milestones", headers=owner.headers)
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["total"] == 3
+    assert [item["title"] for item in body["items"]] == ["Alpha", "Beta", "Launch"]
+    assert [item["target_date"] for item in body["items"]] == [
+        "2026-03-01T00:00:00Z",
+        "2026-06-30T00:00:00Z",
+        "2026-09-01T00:00:00Z",
+    ]
+
+    embedded = await client.get(f"/api/projects/{project_id}", headers=owner.headers)
+    assert [item["title"] for item in embedded.json()["milestones"]] == [
+        "Alpha",
+        "Beta",
+        "Launch",
+    ]
+
+
+async def test_milestones_with_the_same_target_date_keep_creation_order(
+    client, workspace_with_project
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    for title in ("First", "Second"):
+        created = await client.post(
+            f"/api/projects/{project_id}/milestones",
+            json={"title": title, "target_date": "2026-05-01T00:00:00Z"},
+            headers=owner.headers,
+        )
+        assert created.status_code == 201, created.text
+
+    listed = await client.get(f"/api/projects/{project_id}/milestones", headers=owner.headers)
+    titles = [item["title"] for item in listed.json()["items"]]
+    assert titles == ["First", "Second", "Beta"]
+
+
 async def test_member_cannot_create_projects_or_milestones(client, workspace_with_project):
     member = workspace_with_project["member"]
     workspace_id = workspace_with_project["workspace_id"]
