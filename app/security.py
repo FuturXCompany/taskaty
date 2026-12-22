@@ -1,5 +1,3 @@
-"""Password hashing, JWT bearer tokens and the authenticated-user dependency."""
-
 from __future__ import annotations
 
 import uuid
@@ -11,7 +9,6 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
-from .config import Settings
 from .db import get_db
 from .errors import ApiError
 from .models.user import User
@@ -19,69 +16,62 @@ from .models.user import User
 _hasher = PasswordHasher()
 
 
+def configure_password_hasher(env: str) -> None:
+    """Use cheaper Argon2 parameters under test so the suite stays fast."""
+    global _hasher
+    if env == "test":
+        _hasher = PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1, hash_len=16, salt_len=8)
+    else:
+        _hasher = PasswordHasher()
+
+
 def hash_password(password: str) -> str:
-    """Hash a password with Argon2id and a per-password salt."""
     return _hasher.hash(password)
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     try:
         return _hasher.verify(password_hash, password)
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
+    except (VerifyMismatchError, InvalidHashError, VerificationError):
         return False
 
 
-def create_access_token(user_id: uuid.UUID, settings: Settings, now: datetime | None = None) -> tuple[str, int]:
-    """Return ``(token, expires_in_seconds)`` for ``user_id``."""
-    issued_at = now or datetime.now(timezone.utc)
-    expires_in = settings.access_token_ttl_minutes * 60
+def create_access_token(user_id: uuid.UUID, settings) -> tuple[str, int]:
+    expires_in = int(settings.access_token_ttl_minutes) * 60
+    now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
-        "iat": int(issued_at.timestamp()),
-        "exp": int((issued_at + timedelta(seconds=expires_in)).timestamp()),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=expires_in)).timestamp()),
     }
-    token = jwt.encode(payload, settings.resolved_secret_key(), algorithm="HS256")
+    token = jwt.encode(payload, settings.taskaty_secret_key, algorithm="HS256")
     return token, expires_in
 
 
-def decode_access_token(token: str, settings: Settings) -> dict:
+def decode_access_token(token: str, settings) -> uuid.UUID:
     try:
-        return jwt.decode(token, settings.resolved_secret_key(), algorithms=["HS256"])
+        payload = jwt.decode(token, settings.taskaty_secret_key, algorithms=["HS256"])
     except jwt.PyJWTError as exc:
         raise ApiError(401, "unauthorized", "Invalid or expired access token") from exc
-
-
-def _bearer_token(request: Request) -> str:
-    header = request.headers.get("Authorization") or ""
-    if not header.lower().startswith("bearer "):
-        raise ApiError(401, "unauthorized", "Missing or invalid Authorization header")
-    token = header.split(" ", 1)[1].strip()
-    if not token:
-        raise ApiError(401, "unauthorized", "Missing or invalid Authorization header")
-    return token
+    subject = payload.get("sub")
+    if not subject:
+        raise ApiError(401, "unauthorized", "Invalid or expired access token")
+    try:
+        return uuid.UUID(str(subject))
+    except ValueError as exc:
+        raise ApiError(401, "unauthorized", "Invalid or expired access token") from exc
 
 
 def get_current_user(request: Request, session: Session = Depends(get_db)) -> User:
-    """Resolve the caller from the bearer token, or raise ``401``."""
-    settings: Settings = request.app.state.settings
-    payload = decode_access_token(_bearer_token(request), settings)
-    subject = payload.get("sub")
-    try:
-        user_id = uuid.UUID(str(subject))
-    except (ValueError, TypeError) as exc:
-        raise ApiError(401, "unauthorized", "Invalid or expired access token") from exc
+    header = request.headers.get("authorization") or ""
+    if not header.lower().startswith("bearer "):
+        raise ApiError(401, "unauthorized", "Authentication required")
+    token = header[7:].strip()
+    if not token:
+        raise ApiError(401, "unauthorized", "Authentication required")
+    settings = request.app.state.settings
+    user_id = decode_access_token(token, settings)
     user = session.get(User, user_id)
     if user is None or not user.is_active:
-        raise ApiError(401, "unauthorized", "Account is not active")
+        raise ApiError(401, "unauthorized", "Authentication required")
     return user
-
-
-def require_global_role(*roles: str):
-    """Dependency factory enforcing a global account role."""
-
-    def _dependency(user: User = Depends(get_current_user)) -> User:
-        if user.role not in roles:
-            raise ApiError(403, "forbidden", "This action requires a different account role")
-        return user
-
-    return _dependency

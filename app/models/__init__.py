@@ -1,5 +1,3 @@
-"""ORM entities for the Taskaty domain model."""
-
 from .comment import Comment, CommentMention
 from .enums import (
     GlobalRole,

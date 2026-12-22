@@ -1,8 +1,8 @@
-"""Enumerations shared by the ORM models and the API schemas."""
-
 from __future__ import annotations
 
 from enum import Enum
+
+from sqlalchemy import Enum as SAEnum
 
 
 class GlobalRole(str, Enum):
@@ -44,3 +44,14 @@ class NotificationType(str, Enum):
 class TimeEntrySource(str, Enum):
     MANUAL = "manual"
     TIMER = "timer"
+
+
+def enum_type(enum_cls: type[Enum]) -> SAEnum:
+    """Portable TEXT-backed enum column (no native PostgreSQL enum types)."""
+    return SAEnum(
+        enum_cls,
+        native_enum=False,
+        length=32,
+        values_callable=lambda cls: [member.value for member in cls],
+        validate_strings=True,
+    )
