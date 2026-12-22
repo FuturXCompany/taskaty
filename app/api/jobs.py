@@ -1,37 +1,26 @@
-"""Job endpoints."""
-
 from __future__ import annotations
 
-from datetime import datetime
-
-from fastapi import APIRouter, Body, Depends, Request
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from ..db import as_utc, get_db
-from ..jobs.deadline_alerts import AlertRunResult, run_deadline_alerts
+from ..db import get_db
+from ..jobs.deadline_alerts import run_deadline_alerts
 from ..models import GlobalRole, User
-from ..security import require_global_role
+from ..schemas.jobs import AlertRunResultOut, DeadlineAlertRunRequest
+from ..security import get_current_user
+from ..services.rbac import require_global_role
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
-class DeadlineAlertRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    now: datetime | None = None
-
-
-@router.post("/deadline-alerts", response_model=AlertRunResult)
+@router.post("/deadline-alerts", response_model=AlertRunResultOut)
 def run_deadline_alert_job(
     request: Request,
-    payload: DeadlineAlertRequest | None = Body(default=None),
-    _admin: User = Depends(require_global_role(GlobalRole.ADMIN.value)),
+    payload: DeadlineAlertRunRequest | None = None,
+    user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> AlertRunResult:
-    now = as_utc(payload.now) if payload is not None and payload.now is not None else None
-    return run_deadline_alerts(
-        session,
-        now=now,
-        reminder_window_hours=request.app.state.settings.reminder_window_hours,
-    )
+):
+    require_global_role(user, GlobalRole.ADMIN)
+    now = payload.now if payload is not None else None
+    result = run_deadline_alerts(session, now=now, settings=request.app.state.settings)
+    return result.as_dict()

@@ -1,63 +1,73 @@
-"""Comment, mention, blocker and quick-approval endpoints."""
-
 from __future__ import annotations
-
-import uuid
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import User
-from ..schemas.comment import ApprovalCreate, CommentCreate, CommentOut
+from ..schemas.comment import ApprovalRequest, CommentCreateRequest, CommentOut
 from ..schemas.common import Page
-from ..schemas.task import TaskDetail
+from ..schemas.task import TaskDetailOut
 from ..security import get_current_user
 from ..services import comments as comment_service
 from ..services import tasks as task_service
-from ..services.rbac import require_task_role
+from ..services.rbac import parse_uuid, resolve_task
 
-router = APIRouter(tags=["comments"])
+router = APIRouter(prefix="/api/tasks", tags=["comments"])
 
 
-@router.post("/api/tasks/{task_id}/comments", status_code=201, response_model=CommentOut)
+@router.post("/{task_id}/comments", status_code=201, response_model=CommentOut)
 def create_comment(
-    task_id: uuid.UUID,
-    payload: CommentCreate,
+    task_id: str,
+    payload: CommentCreateRequest,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> CommentOut:
-    task, _project, _role = require_task_role(session, user, task_id, "member")
-    comment = comment_service.create_comment(session, task, user, payload)
+):
+    task, project, workspace, _role = resolve_task(
+        session, parse_uuid(task_id, "Task"), user
+    )
+    comment = comment_service.create_comment(
+        session,
+        task,
+        project,
+        workspace,
+        user,
+        body=payload.body,
+        is_blocker=payload.is_blocker,
+    )
     return comment_service.serialize_comment(session, comment)
 
 
-@router.get("/api/tasks/{task_id}/comments", response_model=Page[CommentOut])
+@router.get("/{task_id}/comments", response_model=Page[CommentOut])
 def list_comments(
-    task_id: uuid.UUID,
+    task_id: str,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> Page[CommentOut]:
-    task, _project, _role = require_task_role(session, user, task_id, "member")
-    items, total = comment_service.list_comments(session, task.id, limit, offset)
-    return Page[CommentOut](
-        items=[comment_service.serialize_comment(session, comment) for comment in items],
-        total=total,
-        limit=limit,
-        offset=offset,
+):
+    task, _project, _workspace, _role = resolve_task(
+        session, parse_uuid(task_id, "Task"), user
     )
+    items, total = comment_service.list_comments(session, task, limit=limit, offset=offset)
+    return {
+        "items": [comment_service.serialize_comment(session, item) for item in items],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
-@router.post("/api/tasks/{task_id}/approve", response_model=TaskDetail)
+@router.post("/{task_id}/approve", response_model=TaskDetailOut)
 def approve_task(
-    task_id: uuid.UUID,
-    payload: ApprovalCreate | None = None,
+    task_id: str,
+    payload: ApprovalRequest | None = None,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-) -> TaskDetail:
-    task, _project, _role = require_task_role(session, user, task_id, "member")
+):
+    task, project, workspace, _role = resolve_task(
+        session, parse_uuid(task_id, "Task"), user
+    )
     note = payload.note if payload is not None else None
-    updated = task_service.approve_task(session, task, user, note)
-    return task_service.serialize_task_detail(session, updated)
+    task = comment_service.approve_task(session, task, project, workspace, user, note)
+    return task_service.serialize_task_detail(session, task)
