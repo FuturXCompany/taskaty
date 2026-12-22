@@ -1,27 +1,24 @@
-"""Notification schemas."""
-
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
+from app.models.enums import NotificationType
 
-from .common import Page, StrictModel
+from .common import Page, ResponseModel
 
 
-class NotificationOut(StrictModel):
-    id: uuid.UUID
-    type: str
+class NotificationOut(ResponseModel):
+    id: str
+    type: NotificationType
     title: str
     body: str | None
-    task_id: uuid.UUID | None
-    project_id: uuid.UUID | None
-    created_at: datetime
-    read_at: datetime | None
+    task_id: str | None
+    project_id: str | None
+    created_at: str
+    read_at: str | None
 
 
 class NotificationPage(Page[NotificationOut]):
     unread_count: int
 
 
-class ReadAllResponse(StrictModel):
+class ReadAllOut(ResponseModel):
     updated: int

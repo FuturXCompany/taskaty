@@ -1,74 +1,47 @@
-"""Project and milestone schemas."""
-
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
-
-from pydantic import Field, field_validator
-
-from .common import StrictModel, require_text
+from .common import ApiModel, ResponseModel, UtcDatetime
 
 
-class ProjectCreate(StrictModel):
-    name: str = Field(min_length=1, max_length=160)
+class ProjectCreateRequest(ApiModel):
+    name: str
     description: str | None = None
-    target_deadline: datetime | None = None
-
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value: str) -> str:
-        return require_text(value)
+    target_deadline: UtcDatetime | None = None
 
 
-class ProjectUpdate(StrictModel):
-    name: str | None = Field(default=None, min_length=1, max_length=160)
+class ProjectUpdateRequest(ApiModel):
+    name: str | None = None
     description: str | None = None
-    target_deadline: datetime | None = None
-
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value: str | None) -> str | None:
-        return require_text(value) if value is not None else None
+    target_deadline: UtcDatetime | None = None
 
 
-class MilestoneCreate(StrictModel):
-    title: str = Field(min_length=1, max_length=160)
-    target_date: datetime
-
-    @field_validator("title")
-    @classmethod
-    def _title(cls, value: str) -> str:
-        return require_text(value)
-
-
-class MilestoneUpdate(StrictModel):
-    title: str | None = Field(default=None, min_length=1, max_length=160)
-    target_date: datetime | None = None
-
-    @field_validator("title")
-    @classmethod
-    def _title(cls, value: str | None) -> str | None:
-        return require_text(value) if value is not None else None
-
-
-class MilestoneOut(StrictModel):
-    id: uuid.UUID
+class MilestoneCreateRequest(ApiModel):
     title: str
-    target_date: datetime
+    target_date: UtcDatetime
+
+
+class MilestoneUpdateRequest(ApiModel):
+    title: str | None = None
+    target_date: UtcDatetime | None = None
+
+
+class MilestoneOut(ResponseModel):
+    id: str
+    title: str
+    target_date: str
     task_count: int
 
 
-class ProjectSummary(StrictModel):
-    id: uuid.UUID
-    workspace_id: uuid.UUID
+class ProjectSummaryOut(ResponseModel):
+    id: str
+    workspace_id: str
     name: str
     description: str | None
-    target_deadline: datetime | None
+    target_deadline: str | None
     task_count: int
     completed_task_count: int
-    created_at: datetime
+    created_at: str
 
 
-class ProjectOut(ProjectSummary):
+class ProjectOut(ProjectSummaryOut):
     milestones: list[MilestoneOut]

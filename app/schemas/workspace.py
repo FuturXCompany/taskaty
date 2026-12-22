@@ -1,64 +1,45 @@
-"""Workspace and membership schemas."""
-
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
+from pydantic import EmailStr
 
-from pydantic import Field, field_validator
+from app.models.enums import WorkspaceRole
 
-from ..models.enums import WorkspaceRole
-from .common import StrictModel, require_text
+from .common import ApiModel, ResponseModel
 
 
-class WorkspaceCreate(StrictModel):
-    name: str = Field(min_length=1, max_length=160)
+class WorkspaceCreateRequest(ApiModel):
+    name: str
     description: str | None = None
 
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value: str) -> str:
-        return require_text(value)
 
-
-class WorkspaceUpdate(StrictModel):
-    name: str | None = Field(default=None, min_length=1, max_length=160)
+class WorkspaceUpdateRequest(ApiModel):
+    name: str | None = None
     description: str | None = None
 
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value: str | None) -> str | None:
-        return require_text(value) if value is not None else None
 
-
-class WorkspaceOut(StrictModel):
-    id: uuid.UUID
+class WorkspaceOut(ResponseModel):
+    id: str
     name: str
     description: str | None
-    owner_id: uuid.UUID
-    role: str
+    owner_id: str
+    role: WorkspaceRole
     member_count: int
     project_count: int
-    created_at: datetime
+    created_at: str
 
 
-class WorkspaceMemberOut(StrictModel):
-    user_id: uuid.UUID
+class WorkspaceMemberOut(ResponseModel):
+    user_id: str
     email: str
     display_name: str
-    role: str
-    joined_at: datetime
+    role: WorkspaceRole
+    joined_at: str
 
 
-class MemberInvite(StrictModel):
-    email: str
+class MemberInviteRequest(ApiModel):
+    email: EmailStr
     role: WorkspaceRole
 
-    @field_validator("email")
-    @classmethod
-    def _email(cls, value: str) -> str:
-        return value.strip().lower()
 
-
-class MemberRoleUpdate(StrictModel):
+class MemberRoleUpdateRequest(ApiModel):
     role: WorkspaceRole

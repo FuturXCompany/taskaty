@@ -1,51 +1,48 @@
-"""Time entry and timer schemas."""
-
 from __future__ import annotations
 
-import uuid
-from datetime import date, datetime
+from datetime import date
 
-from pydantic import Field
+from app.models.enums import TimeEntrySource
 
-from .common import Page, StrictModel
-from .user import UserBrief
+from .common import ApiModel, Page, ResponseModel
+from .task import AssigneeOut
 
 
-class TimeEntryCreate(StrictModel):
-    hours: float = Field(gt=0, le=24)
+class TimeEntryCreateRequest(ApiModel):
+    hours: float
     entry_date: date | None = None
-    note: str | None = Field(default=None, max_length=500)
+    note: str | None = None
 
 
-class TimeEntryOut(StrictModel):
-    id: uuid.UUID
-    task_id: uuid.UUID
-    user: UserBrief
-    entry_date: date
+class TimeEntryOut(ResponseModel):
+    id: str
+    task_id: str
+    user: AssigneeOut
+    entry_date: str
     hours: float
     note: str | None
-    source: str
-    created_at: datetime
+    source: TimeEntrySource
+    created_at: str
 
 
 class TimeEntryPage(Page[TimeEntryOut]):
     total_hours: float
 
 
-class TimerOut(StrictModel):
-    id: uuid.UUID
-    task_id: uuid.UUID
-    user_id: uuid.UUID
-    started_at: datetime
-    stopped_at: datetime | None
+class TimerOut(ResponseModel):
+    id: str
+    task_id: str
+    user_id: str
+    started_at: str
+    stopped_at: str | None
     elapsed_seconds: int
-    stopped_previous: bool = False
+    stopped_previous: bool
 
 
-class TimerStopResponse(StrictModel):
+class TimerStopOut(ResponseModel):
     timer: TimerOut
     time_entry: TimeEntryOut
 
 
-class ActiveTimerResponse(StrictModel):
+class ActiveTimerOut(ResponseModel):
     timer: TimerOut | None

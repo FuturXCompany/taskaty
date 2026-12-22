@@ -1,29 +1,24 @@
-"""Analytics and status-report schemas."""
-
 from __future__ import annotations
 
-import uuid
-from datetime import date, datetime
+from app.models.enums import TaskPriority, TaskStatus, WorkspaceRole
 
-from pydantic import ConfigDict, Field
-
-from .common import StrictModel
+from .common import ResponseModel
 
 
-class UpcomingDeadline(StrictModel):
-    task_id: uuid.UUID
+class UpcomingDeadlineOut(ResponseModel):
+    task_id: str
     title: str
-    due_date: datetime
-    priority: str
-    status: str
+    due_date: str
+    priority: TaskPriority
+    status: TaskStatus
     days_until_due: int
 
 
-class WorkloadMember(StrictModel):
-    user_id: uuid.UUID
+class WorkloadMemberOut(ResponseModel):
+    user_id: str
     display_name: str
     email: str
-    workspace_role: str
+    workspace_role: WorkspaceRole
     active_task_count: int
     assigned_estimated_hours: float
     logged_hours: float
@@ -31,54 +26,52 @@ class WorkloadMember(StrictModel):
     weekly_capacity_hours: float
     capacity_ratio: float
     over_capacity: bool
-    upcoming_deadlines: list[UpcomingDeadline]
+    upcoming_deadlines: list[UpcomingDeadlineOut]
 
 
-class WorkloadReport(StrictModel):
-    project_id: uuid.UUID
-    generated_at: datetime
-    members: list[WorkloadMember]
+class WorkloadReportOut(ResponseModel):
+    project_id: str
+    generated_at: str
+    members: list[WorkloadMemberOut]
 
 
-class VelocityBucket(StrictModel):
-    bucket_start: date
-    bucket_end: date
+class VelocityBucketOut(ResponseModel):
+    bucket_start: str
+    bucket_end: str
     label: str
     completed_count: int
     pending_count: int
 
 
-class VelocityTotals(StrictModel):
+class VelocityProjectOut(ResponseModel):
     completed_total: int
     pending_total: int
     average_completed_per_bucket: float
 
 
-class VelocityMember(StrictModel):
-    user_id: uuid.UUID
+class VelocityMemberOut(ResponseModel):
+    user_id: str
     display_name: str
-    buckets: list[VelocityBucket]
+    buckets: list[VelocityBucketOut]
     completed_total: int
     pending_total: int
     average_completed_per_bucket: float
 
 
-class VelocityReport(StrictModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
-
-    project_id: uuid.UUID
+class VelocityReportOut(ResponseModel):
+    project_id: str
     period: str
-    from_date: date = Field(alias="from")
-    to_date: date = Field(alias="to")
-    buckets: list[VelocityBucket]
-    project: VelocityTotals
-    members: list[VelocityMember]
+    from_date: str = ""
+    to_date: str = ""
+    buckets: list[VelocityBucketOut]
+    project: VelocityProjectOut
+    members: list[VelocityMemberOut]
 
 
-class MilestoneProgress(StrictModel):
-    milestone_id: uuid.UUID
+class MilestoneProgressOut(ResponseModel):
+    milestone_id: str
     title: str
-    target_date: datetime
+    target_date: str
     task_count: int
     completed_task_count: int
     total_weight: float
@@ -89,18 +82,18 @@ class MilestoneProgress(StrictModel):
     is_overdue: bool
 
 
-class MilestoneReport(StrictModel):
-    project_id: uuid.UUID
-    generated_at: datetime
-    milestones: list[MilestoneProgress]
+class MilestoneReportOut(ResponseModel):
+    project_id: str
+    generated_at: str
+    milestones: list[MilestoneProgressOut]
 
 
-class ReportWindow(StrictModel):
-    since: datetime
-    until: datetime
+class StatusReportWindowOut(ResponseModel):
+    since: str
+    until: str
 
 
-class ReportSummary(StrictModel):
+class StatusReportSummaryOut(ResponseModel):
     completed_count: int
     delayed_count: int
     blocker_count: int
@@ -108,41 +101,41 @@ class ReportSummary(StrictModel):
     total_logged_hours: float
 
 
-class CompletedTaskRow(StrictModel):
-    task_id: uuid.UUID
+class StatusReportCompletedRowOut(ResponseModel):
+    task_id: str
     title: str
     milestone: str | None
     assignees: list[str]
-    completed_at: datetime
+    completed_at: str
     logged_hours: float
 
 
-class DelayedTaskRow(StrictModel):
-    task_id: uuid.UUID
+class StatusReportDelayedRowOut(ResponseModel):
+    task_id: str
     title: str
     milestone: str | None
     assignees: list[str]
-    due_date: datetime
+    due_date: str
     days_overdue: int
-    status: str
-    priority: str
+    status: TaskStatus
+    priority: TaskPriority
 
 
-class BlockerRow(StrictModel):
-    comment_id: uuid.UUID
-    task_id: uuid.UUID
+class StatusReportBlockerRowOut(ResponseModel):
+    comment_id: str
+    task_id: str
     task_title: str
     author: str
     body: str
-    created_at: datetime
+    created_at: str
 
 
-class StatusReport(StrictModel):
-    project_id: uuid.UUID
+class StatusReportOut(ResponseModel):
+    project_id: str
     project_name: str
-    generated_at: datetime
-    window: ReportWindow
-    summary: ReportSummary
-    completed: list[CompletedTaskRow]
-    delayed: list[DelayedTaskRow]
-    blockers: list[BlockerRow]
+    generated_at: str
+    window: StatusReportWindowOut
+    summary: StatusReportSummaryOut
+    completed: list[StatusReportCompletedRowOut]
+    delayed: list[StatusReportDelayedRowOut]
+    blockers: list[StatusReportBlockerRowOut]

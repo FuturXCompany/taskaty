@@ -1,170 +1,161 @@
-"""Task, board and view schemas."""
-
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from pydantic_core import PydanticCustomError
 
-from ..models.enums import TaskPriority, TaskStatus
-from .common import StrictModel, require_text
-from .user import UserBrief
+from app.models.enums import TaskPriority, TaskStatus
 
-STATUS_CREATE_MESSAGE = (
-    "new tasks always start in todo; use PATCH /api/tasks/{id}/status to move a task"
-)
-STATUS_UPDATE_MESSAGE = "status is changed with PATCH /api/tasks/{id}/status"
+from .common import ApiModel, ResponseModel, UtcDatetime
 
 
-class TaskCreate(StrictModel):
-    title: str = Field(min_length=1, max_length=200)
+class TaskCreateRequest(ApiModel):
+    title: str
     description: str | None = None
     priority: TaskPriority = TaskPriority.MEDIUM
-    estimate_hours: float | None = Field(default=None, ge=0)
-    start_date: datetime | None = None
-    due_date: datetime | None = None
+    estimate_hours: float | None = None
+    start_date: UtcDatetime | None = None
+    due_date: UtcDatetime | None = None
     milestone_id: uuid.UUID | None = None
     parent_task_id: uuid.UUID | None = None
     assignee_ids: list[uuid.UUID] = Field(default_factory=list)
+    status: None = None
 
-    @model_validator(mode="before")
+    @field_validator("status", mode="before")
     @classmethod
-    def _reject_status(cls, data):
-        if isinstance(data, dict) and "status" in data:
-            raise PydanticCustomError("status_not_allowed", STATUS_CREATE_MESSAGE)
-        return data
-
-    @field_validator("title")
-    @classmethod
-    def _title(cls, value: str) -> str:
-        return require_text(value)
+    def _reject_status(cls, _value: object) -> object:
+        raise PydanticCustomError(
+            "status_not_allowed",
+            "new tasks always start in todo; use PATCH /api/tasks/{id}/status to move a task",
+        )
 
 
-class TaskUpdate(StrictModel):
-    title: str | None = Field(default=None, min_length=1, max_length=200)
+class TaskUpdateRequest(ApiModel):
+    title: str | None = None
     description: str | None = None
     priority: TaskPriority | None = None
-    estimate_hours: float | None = Field(default=None, ge=0)
-    start_date: datetime | None = None
-    due_date: datetime | None = None
+    estimate_hours: float | None = None
+    start_date: UtcDatetime | None = None
+    due_date: UtcDatetime | None = None
     milestone_id: uuid.UUID | None = None
     parent_task_id: uuid.UUID | None = None
     assignee_ids: list[uuid.UUID] | None = None
+    status: None = None
 
-    @model_validator(mode="before")
+    @field_validator("status", mode="before")
     @classmethod
-    def _reject_status(cls, data):
-        if isinstance(data, dict) and "status" in data:
-            raise PydanticCustomError("status_not_allowed", STATUS_UPDATE_MESSAGE)
-        return data
-
-    @field_validator("title")
-    @classmethod
-    def _title(cls, value: str | None) -> str | None:
-        return require_text(value) if value is not None else None
+    def _reject_status(cls, _value: object) -> object:
+        raise PydanticCustomError(
+            "status_not_allowed",
+            "status is changed with PATCH /api/tasks/{id}/status",
+        )
 
 
-class TaskStatusUpdate(StrictModel):
+class TaskStatusUpdateRequest(ApiModel):
     status: TaskStatus
-    note: str | None = Field(default=None, max_length=500)
+    note: str | None = None
 
 
-class DependencyCreate(StrictModel):
+class DependencyCreateRequest(ApiModel):
     depends_on_task_id: uuid.UUID
 
 
-class AttachmentBrief(StrictModel):
-    id: uuid.UUID
+class AssigneeOut(ResponseModel):
+    id: str
+    display_name: str
+
+
+class SubtaskSummaryOut(ResponseModel):
+    id: str
+    title: str
+    status: TaskStatus
+    priority: TaskPriority
+    due_date: str | None
+    is_overdue: bool
+    assignees: list[AssigneeOut]
+
+
+class AttachmentSummaryOut(ResponseModel):
+    id: str
     filename: str
     content_type: str
     size_bytes: int
-    created_at: datetime
+    created_at: str
 
 
-class AttachmentOut(AttachmentBrief):
-    task_id: uuid.UUID
-    uploaded_by: uuid.UUID
+class AttachmentOut(AttachmentSummaryOut):
+    task_id: str
+    uploaded_by: str
 
 
-class SubtaskSummary(StrictModel):
-    id: uuid.UUID
+class TaskLinkOut(ResponseModel):
+    id: str
     title: str
-    status: str
-    priority: str
-    due_date: datetime | None
+    status: TaskStatus
+    priority: TaskPriority
+
+
+class TaskDetailOut(ResponseModel):
+    id: str
+    project_id: str
+    milestone_id: str | None
+    milestone_title: str | None
+    parent_task_id: str | None
+    title: str
+    description: str | None
+    status: TaskStatus
+    priority: TaskPriority
+    estimate_hours: float | None
+    logged_hours: float
+    start_date: str | None
+    due_date: str | None
+    completed_at: str | None
+    completed_by: str | None
     is_overdue: bool
-    assignees: list[UserBrief]
+    has_blocker: bool
+    assignees: list[AssigneeOut]
+    subtasks: list[SubtaskSummaryOut]
+    prerequisites: list[TaskLinkOut]
+    dependents: list[TaskLinkOut]
+    attachments: list[AttachmentSummaryOut]
+    comment_count: int
+    created_by: str
+    created_at: str
+    updated_at: str
 
 
-class DependencyRef(StrictModel):
-    id: uuid.UUID
+class TaskCardOut(ResponseModel):
+    id: str
+    project_id: str
     title: str
-    status: str
-    priority: str
-
-
-class TaskCard(StrictModel):
-    id: uuid.UUID
-    project_id: uuid.UUID
-    title: str
-    status: str
-    priority: str
-    start_date: datetime
-    due_date: datetime | None
+    status: TaskStatus
+    priority: TaskPriority
+    start_date: str
+    due_date: str | None
     is_overdue: bool
-    assignees: list[UserBrief]
-    milestone_id: uuid.UUID | None
+    assignees: list[AssigneeOut]
+    milestone_id: str | None
     milestone_title: str | None
     estimate_hours: float | None
     logged_hours: float
     subtask_count: int
     completed_subtask_count: int
-    subtasks: list[SubtaskSummary]
+    subtasks: list[SubtaskSummaryOut]
     attachment_count: int
-    attachments: list[AttachmentBrief]
+    attachments: list[AttachmentSummaryOut]
     comment_count: int
     has_blocker: bool
 
 
-class TaskDetail(StrictModel):
-    id: uuid.UUID
-    project_id: uuid.UUID
-    milestone_id: uuid.UUID | None
-    milestone_title: str | None
-    parent_task_id: uuid.UUID | None
-    title: str
-    description: str | None
-    status: str
-    priority: str
-    estimate_hours: float | None
-    logged_hours: float
-    start_date: datetime | None
-    due_date: datetime | None
-    completed_at: datetime | None
-    completed_by: uuid.UUID | None
-    is_overdue: bool
-    has_blocker: bool
-    assignees: list[UserBrief]
-    subtasks: list[SubtaskSummary]
-    prerequisites: list[DependencyRef]
-    dependents: list[DependencyRef]
-    attachments: list[AttachmentBrief]
-    comment_count: int
-    created_by: uuid.UUID
-    created_at: datetime
-    updated_at: datetime
-
-
-class BoardColumn(StrictModel):
-    status: str
+class BoardColumnOut(ResponseModel):
+    status: TaskStatus
     title: str
     count: int
-    tasks: list[TaskCard]
+    tasks: list[TaskCardOut]
 
 
-class Board(StrictModel):
-    project_id: uuid.UUID
-    generated_at: datetime
-    columns: list[BoardColumn]
+class BoardOut(ResponseModel):
+    project_id: str
+    generated_at: str
+    columns: list[BoardColumnOut]
