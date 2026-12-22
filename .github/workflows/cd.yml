@@ -1,0 +1,65 @@
+name: CD
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No container image to publish
+        if: hashFiles('Dockerfile') == ''
+        run: echo "This product does not ship as a container image, so the release is the deliverable."
+
+      - name: Log in to GHCR
+        if: hashFiles('Dockerfile') != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        if: hashFiles('Dockerfile') != ''
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        if: hashFiles('Dockerfile') != ''
+        run: |
+          TAG="${{ github.event.release.tag_name || 'manual' }}"
+          docker build -t "${{ steps.img.outputs.name }}:$TAG" -t "${{ steps.img.outputs.name }}:latest" .
+          docker push "${{ steps.img.outputs.name }}:$TAG"
+          docker push "${{ steps.img.outputs.name }}:latest"
+
+      - name: Verify the published image
+        if: hashFiles('Dockerfile') != ''
+        shell: bash
+        run: |
+          set -- "${{ steps.img.outputs.name }}:latest"
+          IMAGE="$1"
+          docker run -d --name app "$IMAGE"
+          if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$IMAGE")" = "yes" ]; then
+            for i in $(seq 1 60); do
+              status=$(docker inspect --format '{{.State.Health.Status}}' app)
+              if [ "$status" = "healthy" ]; then echo "Container is healthy"; exit 0; fi
+              if [ "$(docker inspect --format '{{.State.Running}}' app)" != "true" ]; then break; fi
+              sleep 2
+            done
+            echo "The container did not become healthy (its HEALTHCHECK)"
+          else
+            sleep 10
+            if [ "$(docker inspect --format '{{.State.Running}}' app)" = "true" ]; then echo "Container is running"; exit 0; fi
+            if [ "$(docker inspect --format '{{.State.ExitCode}}' app)" = "0" ]; then echo "Container ran and exited 0"; exit 0; fi
+            echo "The container exited with an error"
+          fi
+          docker logs app
+          exit 1

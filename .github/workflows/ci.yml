@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Toolchain setup for the project's stack goes here when the runner's defaults are not enough
+      # (for example actions/setup-node, actions/setup-java, actions/setup-go).
+
+      - name: Tests
+        run: |
+          if [ -f scripts/test ]; then bash scripts/test; else echo "No scripts/test yet"; fi
+
+      - name: Build the container image
+        if: hashFiles('Dockerfile') != ''
+        run: docker build -t app:ci .
+
+      - name: Check the container
+        if: hashFiles('Dockerfile') != ''
+        shell: bash
+        run: |
+          set -- app:ci
+          IMAGE="$1"
+          docker run -d --name app "$IMAGE"
+          if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$IMAGE")" = "yes" ]; then
+            for i in $(seq 1 60); do
+              status=$(docker inspect --format '{{.State.Health.Status}}' app)
+              if [ "$status" = "healthy" ]; then echo "Container is healthy"; exit 0; fi
+              if [ "$(docker inspect --format '{{.State.Running}}' app)" != "true" ]; then break; fi
+              sleep 2
+            done
+            echo "The container did not become healthy (its HEALTHCHECK)"
+          else
+            sleep 10
+            if [ "$(docker inspect --format '{{.State.Running}}' app)" = "true" ]; then echo "Container is running"; exit 0; fi
+            if [ "$(docker inspect --format '{{.State.ExitCode}}' app)" = "0" ]; then echo "Container ran and exited 0"; exit 0; fi
+            echo "The container exited with an error"
+          fi
+          docker logs app
+          exit 1
