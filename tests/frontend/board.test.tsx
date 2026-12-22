@@ -247,4 +247,33 @@ describe('project board', () => {
       await screen.findByText('You do not have permission to perform this action.'),
     ).toBeInTheDocument()
   })
+
+  it('diagnostic: reports the drag outcome', async () => {
+    const calls = mockFetch((call) => {
+      if (call.url === '/api/projects/proj-1') return jsonResponse(project)
+      if (call.url === '/api/projects/proj-1/board') return jsonResponse(board)
+      if (call.url === '/api/tasks/task-1/status' && call.method === 'PATCH') {
+        return jsonResponse(movedTask)
+      }
+      throw new Error(`unexpected request: ${call.method} ${call.url}`)
+    })
+
+    renderProject()
+    await screen.findByText('Design the board API')
+
+    await dragCardOneColumnRight('Design the board API')
+
+    const columns = Array.from(document.querySelectorAll('[data-column-status]')).map((el) => ({
+      status: el.getAttribute('data-column-status'),
+      tasks: Array.from(el.querySelectorAll('[data-task-id]')).map((node) =>
+        node.getAttribute('data-task-id'),
+      ),
+    }))
+
+    expect({
+      activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
+      columns,
+      calls: calls.map((call) => `${call.method} ${call.url}`),
+    }).toEqual('DIAGNOSTIC')
+  })
 })
