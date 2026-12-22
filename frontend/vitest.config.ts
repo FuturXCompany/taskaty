@@ -4,7 +4,6 @@ import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const fromFrontend = (target: string) => path.resolve(here, target)
 const packageDir = (name: string) => path.resolve(here, 'node_modules', name)
 
 // Every UI test lives under tests/frontend at the repository root, so the
@@ -25,15 +24,15 @@ export default defineConfig({
   },
   server: {
     fs: {
-      allow: [fromFrontend('..')],
+      allow: [path.resolve(here, '..')],
     },
   },
   test: {
     environment: 'jsdom',
     globals: false,
     css: false,
-    setupFiles: [fromFrontend('../tests/frontend/setup.ts')],
-    include: [fromFrontend('../tests/frontend/**/*.test.{ts,tsx}')],
+    setupFiles: ['../tests/frontend/setup.ts'],
+    include: ['../tests/frontend/**/*.test.{ts,tsx}'],
     restoreMocks: true,
   },
 })

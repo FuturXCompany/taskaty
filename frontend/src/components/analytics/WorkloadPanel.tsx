@@ -39,21 +39,26 @@ export function WorkloadPanel({ projectId }: { projectId: string }) {
                 </div>
 
                 <div className="workload-card__stats">
-                  <span>{member.active_task_count} active tasks</span>
-                  <span>{formatHours(member.assigned_estimated_hours)} assigned</span>
-                  <span>{formatHours(member.logged_hours)} logged</span>
+                  <span>{`${member.active_task_count} active tasks`}</span>
+                  <span>{`${formatHours(member.assigned_estimated_hours)} assigned`}</span>
+                  <span>{`${formatHours(member.logged_hours)} logged`}</span>
                 </div>
 
                 <div>
-                  <div className="meter" role="img" aria-label={`Capacity ratio ${member.capacity_ratio}`}>
+                  <div
+                    className="meter"
+                    role="img"
+                    aria-label={`Capacity ratio ${member.capacity_ratio}`}
+                  >
                     <div
                       className={`meter__fill${member.over_capacity ? ' meter__fill--over' : ''}`}
                       style={{ width: `${percent}%` }}
                     />
                   </div>
                   <p className="card__meta">
-                    Capacity ratio {member.capacity_ratio.toFixed(2)} of{' '}
-                    {formatHours(member.weekly_capacity_hours)} per week
+                    {`Capacity ratio ${member.capacity_ratio.toFixed(2)} of ${formatHours(
+                      member.weekly_capacity_hours,
+                    )} per week`}
                   </p>
                 </div>
 
@@ -67,7 +72,7 @@ export function WorkloadPanel({ projectId }: { projectId: string }) {
                         <li key={deadline.task_id}>
                           {deadline.title}{' '}
                           <span className="card__meta">
-                            due {formatDate(deadline.due_date)} ({deadline.days_until_due}d)
+                            {`due ${formatDate(deadline.due_date)} (${deadline.days_until_due}d)`}
                           </span>
                         </li>
                       ))}

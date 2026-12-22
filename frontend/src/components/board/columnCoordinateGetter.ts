@@ -17,9 +17,10 @@ export const columnCoordinateGetter = ((event: KeyboardEvent, args: any) => {
   const droppableRects = context.droppableRects
   if (!droppableContainers || !droppableRects) return undefined
 
-  const enabled = typeof droppableContainers.getEnabled === 'function'
-    ? droppableContainers.getEnabled()
-    : Array.from(droppableContainers.values())
+  const enabled =
+    typeof droppableContainers.getEnabled === 'function'
+      ? droppableContainers.getEnabled()
+      : Array.from(droppableContainers.values())
 
   const columns = enabled
     .map((container: any) => ({ id: container.id, rect: droppableRects.get(container.id) }))
@@ -31,6 +32,7 @@ export const columnCoordinateGetter = ((event: KeyboardEvent, args: any) => {
   event.preventDefault()
 
   const activeWidth: number = context.activeNodeRect?.width ?? 0
+  const activeHeight: number = context.activeNodeRect?.height ?? 0
   const centerX = currentCoordinates.x + activeWidth / 2
 
   let currentIndex = 0
@@ -50,6 +52,6 @@ export const columnCoordinateGetter = ((event: KeyboardEvent, args: any) => {
 
   return {
     x: target.left + target.width / 2 - activeWidth / 2,
-    y: target.top + target.height / 2,
+    y: target.top + target.height / 2 - activeHeight / 2,
   }
 }) as KeyboardCoordinateGetter
