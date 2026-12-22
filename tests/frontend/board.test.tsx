@@ -152,20 +152,28 @@ function renderProject() {
 }
 
 /**
+ * The drag sensor is wired up after the pick-up key has been handled, so let
+ * pending work and timers settle before sending the next key.
+ */
+async function settle() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  })
+}
+
+/**
  * Picks a card up with Space, moves it one column right, and drops it. Every
- * key event targets the focused drag handle, exactly as a keyboard user would,
- * and the pending work is flushed between presses so the drag sensor is in
- * place before the next key arrives.
+ * key event targets the focused drag handle, exactly as a keyboard user would.
  */
 async function dragCardOneColumnRight(title: string) {
   const handle = screen.getByRole('button', { name: `Move ${title}` })
   handle.focus()
   fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-  await act(async () => {})
+  await settle()
   fireEvent.keyDown(handle, { code: 'ArrowRight', key: 'ArrowRight' })
-  await act(async () => {})
+  await settle()
   fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-  await act(async () => {})
+  await settle()
 }
 
 describe('project board', () => {
@@ -274,53 +282,7 @@ describe('project board', () => {
     renderProject()
     await screen.findByText('Design the board API')
 
-    const sensorKeydowns: string[] = []
-    const documentKeydowns: string[] = []
-    document.addEventListener('keydown', (event) => {
-      documentKeydowns.push((event as KeyboardEvent).code)
-    })
-
-    const originalAdd = EventTarget.prototype.addEventListener
-    vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (
-      this: EventTarget,
-      type: string,
-      listener: EventListenerOrEventListenerObject | null,
-      options?: boolean | AddEventListenerOptions,
-    ) {
-      if (type === 'keydown' && typeof listener === 'function') {
-        const wrapped = function (this: EventTarget, event: Event) {
-          sensorKeydowns.push((event as KeyboardEvent).code)
-          return (listener as EventListener).call(this, event)
-        }
-        return originalAdd.call(this, type, wrapped as EventListener, options)
-      }
-      return originalAdd.call(this, type, listener, options)
-    })
-
-    const handle = screen.getByRole('button', { name: 'Move Design the board API' })
-    const snapshots: unknown[] = []
-    const snap = (label: string) =>
-      snapshots.push({
-        label,
-        connected: handle.isConnected,
-        pressed: handle.getAttribute('aria-pressed'),
-        activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
-        getter: (globalThis as any).__dragDiagnostic ?? null,
-        sensorKeydowns: [...sensorKeydowns],
-        documentKeydowns: [...documentKeydowns],
-      })
-
-    handle.focus()
-    snap('before')
-    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-    await act(async () => {})
-    snap('after-start')
-    fireEvent.keyDown(handle, { code: 'ArrowRight', key: 'ArrowRight' })
-    await act(async () => {})
-    snap('after-right')
-    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-    await act(async () => {})
-    snap('after-drop')
+    await dragCardOneColumnRight('Design the board API')
 
     const moved = Boolean(
       within(screen.getByRole('region', { name: 'In Progress' })).queryByText(
@@ -331,7 +293,7 @@ describe('project board', () => {
     if (!moved) {
       expect({
         moved,
-        snapshots,
+        getter: (globalThis as any).__dragDiagnostic ?? null,
         calls: calls.map((call) => `${call.method} ${call.url}`),
       }).toEqual('DIAGNOSTIC')
     }
