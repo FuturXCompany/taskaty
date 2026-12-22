@@ -274,6 +274,24 @@ describe('project board', () => {
     renderProject()
     await screen.findByText('Design the board API')
 
+    const sensorKeydowns: string[] = []
+    const originalAdd = EventTarget.prototype.addEventListener
+    vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (
+      this: EventTarget,
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      if (type === 'keydown' && typeof listener === 'function') {
+        const wrapped = function (this: EventTarget, event: Event) {
+          sensorKeydowns.push((event as KeyboardEvent).code)
+          return (listener as EventListener).call(this, event)
+        }
+        return originalAdd.call(this, type, wrapped as EventListener, options)
+      }
+      return originalAdd.call(this, type, listener, options)
+    })
+
     await dragCardOneColumnRight('Design the board API')
 
     const moved = Boolean(
@@ -285,6 +303,8 @@ describe('project board', () => {
     if (!moved) {
       expect({
         moved,
+        sensorKeydowns,
+        scrollingElement: document.scrollingElement,
         getter: (globalThis as any).__dragDiagnostic ?? null,
         calls: calls.map((call) => `${call.method} ${call.url}`),
       }).toEqual('DIAGNOSTIC')
