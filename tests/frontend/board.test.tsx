@@ -275,6 +275,11 @@ describe('project board', () => {
     await screen.findByText('Design the board API')
 
     const sensorKeydowns: string[] = []
+    const documentKeydowns: string[] = []
+    document.addEventListener('keydown', (event) => {
+      documentKeydowns.push((event as KeyboardEvent).code)
+    })
+
     const originalAdd = EventTarget.prototype.addEventListener
     vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (
       this: EventTarget,
@@ -292,7 +297,30 @@ describe('project board', () => {
       return originalAdd.call(this, type, listener, options)
     })
 
-    await dragCardOneColumnRight('Design the board API')
+    const handle = screen.getByRole('button', { name: 'Move Design the board API' })
+    const snapshots: unknown[] = []
+    const snap = (label: string) =>
+      snapshots.push({
+        label,
+        connected: handle.isConnected,
+        pressed: handle.getAttribute('aria-pressed'),
+        activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
+        getter: (globalThis as any).__dragDiagnostic ?? null,
+        sensorKeydowns: [...sensorKeydowns],
+        documentKeydowns: [...documentKeydowns],
+      })
+
+    handle.focus()
+    snap('before')
+    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
+    await act(async () => {})
+    snap('after-start')
+    fireEvent.keyDown(handle, { code: 'ArrowRight', key: 'ArrowRight' })
+    await act(async () => {})
+    snap('after-right')
+    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
+    await act(async () => {})
+    snap('after-drop')
 
     const moved = Boolean(
       within(screen.getByRole('region', { name: 'In Progress' })).queryByText(
@@ -303,9 +331,7 @@ describe('project board', () => {
     if (!moved) {
       expect({
         moved,
-        sensorKeydowns,
-        scrollingElement: document.scrollingElement,
-        getter: (globalThis as any).__dragDiagnostic ?? null,
+        snapshots,
         calls: calls.map((call) => `${call.method} ${call.url}`),
       }).toEqual('DIAGNOSTIC')
     }
