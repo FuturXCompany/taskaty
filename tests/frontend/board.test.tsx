@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import type { BoardData, Project, TaskCardData, TaskDetail } from '../../frontend/src/api/types'
@@ -39,6 +39,19 @@ beforeEach(() => {
     }
     return rect(0, 0, 0, 0)
   })
+
+  // jsdom has no layout, so the document always looks scrollable. The keyboard
+  // sensor would then scroll the page on an arrow key instead of moving the
+  // card, so report no scrolling element and let the arrow keys reach the
+  // column coordinate getter.
+  Object.defineProperty(document, 'scrollingElement', {
+    configurable: true,
+    get: () => null,
+  })
+})
+
+afterEach(() => {
+  delete (document as unknown as Record<string, unknown>).scrollingElement
 })
 
 const project: Project = {
@@ -261,33 +274,20 @@ describe('project board', () => {
     renderProject()
     await screen.findByText('Design the board API')
 
-    ;(globalThis as any).__dragDiagnostic = null
+    await dragCardOneColumnRight('Design the board API')
 
-    const handle = screen.getByRole('button', { name: 'Move Design the board API' })
-    const snapshots: unknown[] = []
-    const snap = (label: string) =>
-      snapshots.push({
-        label,
-        pressed: handle.getAttribute('aria-pressed'),
-        activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
+    const moved = Boolean(
+      within(screen.getByRole('region', { name: 'In Progress' })).queryByText(
+        'Design the board API',
+      ),
+    )
+
+    if (!moved) {
+      expect({
+        moved,
         getter: (globalThis as any).__dragDiagnostic ?? null,
-      })
-
-    handle.focus()
-    snap('before')
-    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-    await act(async () => {})
-    snap('after-start')
-    fireEvent.keyDown(handle, { code: 'ArrowRight', key: 'ArrowRight' })
-    await act(async () => {})
-    snap('after-right')
-    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
-    await act(async () => {})
-    snap('after-drop')
-
-    expect({
-      snapshots,
-      calls: calls.map((call) => `${call.method} ${call.url}`),
-    }).toEqual('DIAGNOSTIC')
+        calls: calls.map((call) => `${call.method} ${call.url}`),
+      }).toEqual('DIAGNOSTIC')
+    }
   })
 })
