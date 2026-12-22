@@ -24,7 +24,9 @@ def build_engine(url: str, *, static_pool: bool = False) -> Engine:
     kwargs: dict = {}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
-        if static_pool:
+        # An in-memory database only exists for as long as its connection does,
+        # so every session has to share the very same connection.
+        if static_pool or ":memory:" in url:
             kwargs["poolclass"] = StaticPool
     engine = create_engine(url, **kwargs)
     if url.startswith("sqlite"):

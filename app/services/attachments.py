@@ -30,7 +30,7 @@ def serialize_attachment(attachment: TaskAttachment) -> dict:
 
 def sanitize_filename(name: str | None) -> str:
     base = (name or "").replace("\\", "/").split("/")[-1].strip()
-    base = re.sub(r"[\x00-\x1f\x7f]", "", base)
+    base = re.sub(r'[\x00-\x1f\x7f"\\]', "", base)
     if not base:
         base = "file"
     return base[:200]
