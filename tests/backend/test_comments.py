@@ -92,19 +92,56 @@ async def test_a_handle_matching_two_members_notifies_both(
     owner = workspace_with_project["owner"]
     workspace_id = workspace_with_project["workspace_id"]
     project_id = workspace_with_project["project_id"]
-    twin = await make_user("twin@example.com", "Twin Person")
-    await client.post(
-        f"/api/workspaces/{workspace_id}/members",
-        json={"email": twin.email, "role": "member"},
-        headers=owner.headers,
-    )
-    task = await make_task(project_id, owner)
+
+    # Both members match @gracehopper: the first through the local part of the email
+    # address, the second through the display name with its whitespace removed.
+    by_email = await make_user("gracehopper@example.com", "Grace Hopper")
+    by_name = await make_user("g.hopper@example.com", "GraceHopper")
+    for newcomer in (by_email, by_name):
+        invited = await client.post(
+            f"/api/workspaces/{workspace_id}/members",
+            json={"email": newcomer.email, "role": "member"},
+            headers=owner.headers,
+        )
+        assert invited.status_code == 201, invited.text
+
+    task = await make_task(project_id, owner, title="Ambiguous handle")
     response = await client.post(
         f"/api/tasks/{task['id']}/comments",
-        json={"body": "@twin please look"},
+        json={"body": "@gracehopper please look"},
         headers=owner.headers,
     )
-    assert [item["id"] for item in response.json()["mentions"]] == [twin.id]
+    assert response.status_code == 201, response.text
+    assert {item["id"] for item in response.json()["mentions"]} == {by_email.id, by_name.id}
+
+    for member in (by_email, by_name):
+        feed = await client.get("/api/notifications", headers=member.headers)
+        types = [item["type"] for item in feed.json()["items"]]
+        assert types.count("mention") == 1
+
+    author_feed = await client.get("/api/notifications", headers=owner.headers)
+    assert author_feed.json()["total"] == 0
+
+
+async def test_a_member_is_notified_once_per_comment(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    member = workspace_with_project["member"]
+    project_id = workspace_with_project["project_id"]
+    task = await make_task(project_id, owner, title="Repeated mentions")
+
+    response = await client.post(
+        f"/api/tasks/{task['id']}/comments",
+        json={"body": "@member @member @MiaMember ping"},
+        headers=owner.headers,
+    )
+    assert response.status_code == 201, response.text
+    assert [item["id"] for item in response.json()["mentions"]] == [member.id]
+
+    feed = await client.get("/api/notifications", headers=member.headers)
+    types = [item["type"] for item in feed.json()["items"]]
+    assert types.count("mention") == 1
 
 
 async def test_blocker_flag_is_reflected_on_the_task(
@@ -151,6 +188,34 @@ async def test_comments_are_listed_oldest_first_with_pagination(
     assert body["total"] == 3
     assert body["limit"] == 2
     assert [item["body"] for item in body["items"]] == ["Comment 0", "Comment 1"]
+
+
+async def test_a_non_member_cannot_comment_or_approve(
+    client, workspace_with_project, make_task, make_user
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    outsider = await make_user("outsider@example.com", "Otto Outsider")
+    task = await make_task(project_id, owner, title="Members only")
+    await client.patch(
+        f"/api/tasks/{task['id']}/status", json={"status": "under_review"}, headers=owner.headers
+    )
+
+    comment = await client.post(
+        f"/api/tasks/{task['id']}/comments", json={"body": "Let me in"}, headers=outsider.headers
+    )
+    assert comment.status_code == 403
+    assert comment.json()["error"]["code"] == "forbidden"
+
+    # The task is in under_review, so the 403 comes from the permission check and not
+    # from the 409 that a non-reviewable task would produce.
+    approve = await client.post(f"/api/tasks/{task['id']}/approve", headers=outsider.headers)
+    assert approve.status_code == 403
+    assert approve.json()["error"]["code"] == "forbidden"
+
+    detail = await client.get(f"/api/tasks/{task['id']}", headers=owner.headers)
+    assert detail.json()["status"] == "under_review"
+    assert detail.json()["comment_count"] == 0
 
 
 async def test_approval_requires_under_review(client, workspace_with_project, make_task):
