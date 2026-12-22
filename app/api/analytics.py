@@ -6,12 +6,12 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import User
-from ..schemas.analytics import MilestoneReport, StatusReport, VelocityReport, WorkloadReport
+from ..schemas.analytics import MilestoneReport, VelocityReport, WorkloadReport
 from ..security import get_current_user
 from ..services import analytics as analytics_service
 from ..services import reports as report_service
@@ -19,17 +19,18 @@ from ..services.rbac import require_project_role
 
 router = APIRouter(tags=["analytics"])
 
+DEFAULT_BUCKETS = {"day": 14, "week": 12, "month": 12}
+
 
 @router.get("/api/projects/{project_id}/analytics/workload", response_model=WorkloadReport)
 def workload(
     project_id: uuid.UUID,
+    request: Request,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> WorkloadReport:
     project, _role = require_project_role(session, user, project_id, "manager")
-    return analytics_service.workload_report(session, project, _role and None or None) if False else (
-        analytics_service.workload_report(session, project, _settings(session))
-    )
+    return analytics_service.workload_report(session, project, request.app.state.settings)
 
 
 @router.get("/api/projects/{project_id}/analytics/velocity", response_model=VelocityReport)
@@ -41,8 +42,9 @@ def velocity(
     session: Session = Depends(get_db),
 ) -> VelocityReport:
     project, _role = require_project_role(session, user, project_id, "manager")
-    default_buckets = {"day": 14, "week": 12, "month": 12}[period]
-    return analytics_service.velocity_report(session, project, period, buckets or default_buckets)
+    return analytics_service.velocity_report(
+        session, project, period, buckets if buckets is not None else DEFAULT_BUCKETS[period]
+    )
 
 
 @router.get("/api/projects/{project_id}/analytics/milestones", response_model=MilestoneReport)
