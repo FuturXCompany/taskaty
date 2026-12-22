@@ -1,29 +1,39 @@
-"""Notification creation, listing and read marking."""
-
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from collections.abc import Iterable
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..db import utcnow
 from ..errors import ApiError
-from ..models import Notification
+from ..models import Notification, NotificationType, User
+from ..models.base import iso_utc, utcnow
+
+
+def serialize_notification(notification: Notification) -> dict:
+    return {
+        "id": str(notification.id),
+        "type": notification.type,
+        "title": notification.title,
+        "body": notification.body,
+        "task_id": str(notification.task_id) if notification.task_id else None,
+        "project_id": str(notification.project_id) if notification.project_id else None,
+        "created_at": iso_utc(notification.created_at),
+        "read_at": iso_utc(notification.read_at),
+    }
 
 
 def create_notification(
     session: Session,
     *,
     user_id: uuid.UUID,
-    type: str,
+    type: NotificationType,
     title: str,
     body: str | None = None,
     task_id: uuid.UUID | None = None,
     project_id: uuid.UUID | None = None,
     dedupe_key: str | None = None,
-    created_at: datetime | None = None,
 ) -> Notification:
     notification = Notification(
         user_id=user_id,
@@ -33,68 +43,95 @@ def create_notification(
         task_id=task_id,
         project_id=project_id,
         dedupe_key=dedupe_key,
-        created_at=created_at or utcnow(),
+        created_at=utcnow(),
     )
     session.add(notification)
     return notification
 
 
-def insert_notification_ignore(session: Session, values: dict) -> bool:
-    """Insert a notification, skipping it when its ``dedupe_key`` already exists.
+def notify_users(
+    session: Session,
+    user_ids: Iterable[uuid.UUID | None],
+    *,
+    type: NotificationType,
+    title: str,
+    body: str | None = None,
+    task_id: uuid.UUID | None = None,
+    project_id: uuid.UUID | None = None,
+    exclude: uuid.UUID | None = None,
+) -> list[Notification]:
+    """One notification per distinct recipient, never for the excluded actor."""
+    created: list[Notification] = []
+    seen: set[uuid.UUID] = set()
+    for user_id in user_ids:
+        if user_id is None or user_id in seen:
+            continue
+        if exclude is not None and user_id == exclude:
+            continue
+        seen.add(user_id)
+        created.append(
+            create_notification(
+                session,
+                user_id=user_id,
+                type=type,
+                title=title,
+                body=body,
+                task_id=task_id,
+                project_id=project_id,
+            )
+        )
+    return created
 
-    Returns ``True`` when a row was actually inserted. The conflict handling is
-    done by the database (``ON CONFLICT (dedupe_key) DO NOTHING`` on PostgreSQL,
-    ``INSERT OR IGNORE`` on SQLite), so the rule holds across processes.
-    """
+
+def insert_deduplicated(session: Session, values: dict) -> bool:
+    """INSERT ... ON CONFLICT (dedupe_key) DO NOTHING. True when a row was inserted."""
     dialect = session.get_bind().dialect.name
-    if dialect == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert as dialect_insert
-
-        stmt = dialect_insert(Notification).values(**values).on_conflict_do_nothing(index_elements=["dedupe_key"])
-    elif dialect == "postgresql":
+    if dialect == "postgresql":
         from sqlalchemy.dialects.postgresql import insert as dialect_insert
-
-        stmt = dialect_insert(Notification).values(**values).on_conflict_do_nothing(index_elements=["dedupe_key"])
-    else:  # pragma: no cover - only SQLite and PostgreSQL are supported
-        existing = session.scalar(select(Notification.id).where(Notification.dedupe_key == values.get("dedupe_key")))
-        if existing is not None:
-            return False
-        session.add(Notification(**values))
-        return True
-    result = session.execute(stmt)
+    else:
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    statement = (
+        dialect_insert(Notification)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["dedupe_key"])
+    )
+    result = session.execute(statement)
     return (result.rowcount or 0) > 0
 
 
 def list_notifications(
     session: Session,
-    user_id: uuid.UUID,
+    user: User,
+    *,
     unread_only: bool,
     limit: int,
     offset: int,
 ) -> tuple[list[Notification], int, int]:
-    base = select(Notification).where(Notification.user_id == user_id)
+    base = select(Notification).where(Notification.user_id == user.id)
     if unread_only:
         base = base.where(Notification.read_at.is_(None))
     total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
     items = list(
         session.scalars(
-            base.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit).offset(offset)
+            base.order_by(Notification.created_at.desc(), Notification.id.desc())
+            .limit(limit)
+            .offset(offset)
         ).all()
     )
     unread_count = (
         session.scalar(
-            select(func.count(Notification.id)).where(
-                Notification.user_id == user_id, Notification.read_at.is_(None)
-            )
+            select(func.count())
+            .select_from(Notification)
+            .where(Notification.user_id == user.id, Notification.read_at.is_(None))
         )
         or 0
     )
     return items, total, unread_count
 
 
-def mark_read(session: Session, user_id: uuid.UUID, notification_id: uuid.UUID) -> Notification:
+def mark_read(session: Session, user: User, notification_id: uuid.UUID) -> Notification:
     notification = session.get(Notification, notification_id)
-    if notification is None or notification.user_id != user_id:
+    if notification is None or notification.user_id != user.id:
         raise ApiError(404, "not_found", "Notification not found")
     if notification.read_at is None:
         notification.read_at = utcnow()
@@ -102,11 +139,16 @@ def mark_read(session: Session, user_id: uuid.UUID, notification_id: uuid.UUID) 
     return notification
 
 
-def mark_all_read(session: Session, user_id: uuid.UUID) -> int:
-    result = session.execute(
-        update(Notification)
-        .where(Notification.user_id == user_id, Notification.read_at.is_(None))
-        .values(read_at=utcnow())
+def mark_all_read(session: Session, user: User) -> int:
+    unread = list(
+        session.scalars(
+            select(Notification).where(
+                Notification.user_id == user.id, Notification.read_at.is_(None)
+            )
+        ).all()
     )
+    now = utcnow()
+    for notification in unread:
+        notification.read_at = now
     session.commit()
-    return int(result.rowcount or 0)
+    return len(unread)
