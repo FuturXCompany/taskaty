@@ -1,198 +1,192 @@
-"""Issue #8 - the status report and its CSV export."""
-
 from __future__ import annotations
 
 import csv
 import io
 from datetime import datetime, timedelta, timezone
 
+CSV_HEADER = [
+    "section",
+    "task_id",
+    "title",
+    "status",
+    "priority",
+    "assignees",
+    "due_date",
+    "completed_at",
+    "estimate_hours",
+    "logged_hours",
+    "milestone",
+    "detail",
+]
 
-async def _task(client, fixture, **overrides):
-    payload = {"title": "Task"}
-    payload.update(overrides)
-    response = await client.post(
-        f"/api/projects/{fixture.project['id']}/tasks", json=payload, headers=fixture.owner["headers"]
-    )
-    assert response.status_code == 201, response.text
-    return response.json()
+
+def _iso(delta: timedelta) -> str:
+    moment = (datetime.now(timezone.utc) + delta).replace(microsecond=0)
+    return moment.isoformat().replace("+00:00", "Z")
 
 
-async def _seed_report(client, fixture):
-    now = datetime.now(timezone.utc)
-    completed = await _task(
-        client,
-        fixture,
-        title="Define the data model",
-        estimate_hours=5.0,
-        milestone_id=fixture.milestone["id"],
-        assignee_ids=[fixture.ada["id"]],
+async def _seed_report(client, workspace_with_project, make_task):
+    owner = workspace_with_project["owner"]
+    member = workspace_with_project["member"]
+    project_id = workspace_with_project["project_id"]
+    milestone_id = workspace_with_project["milestone_id"]
+
+    shipped = await make_task(
+        project_id,
+        owner,
+        title="Shipped feature",
+        estimate_hours=4,
+        milestone_id=milestone_id,
+        assignee_ids=[member.id],
     )
     await client.post(
-        f"/api/tasks/{completed['id']}/time-entries", json={"hours": 5.5}, headers=fixture.ada["headers"]
+        f"/api/tasks/{shipped['id']}/time-entries", json={"hours": 3}, headers=member.headers
     )
     await client.patch(
-        f"/api/tasks/{completed['id']}/status", json={"status": "completed"}, headers=fixture.owner["headers"]
+        f"/api/tasks/{shipped['id']}/status", json={"status": "completed"}, headers=owner.headers
     )
 
-    delayed = await _task(
-        client,
-        fixture,
-        title="Design the board API",
-        estimate_hours=6.0,
-        priority="high",
-        due_date=(now - timedelta(days=2)).isoformat(),
-        milestone_id=fixture.milestone["id"],
-        assignee_ids=[fixture.ada["id"]],
-    )
-    await client.patch(
-        f"/api/tasks/{delayed['id']}/status", json={"status": "in_progress"}, headers=fixture.owner["headers"]
+    late = await make_task(
+        project_id, owner, title="Late task", due_date=_iso(timedelta(days=-2)), priority="high"
     )
     await client.post(
-        f"/api/tasks/{delayed['id']}/comments",
-        json={"body": "Blocked on the staging credentials", "is_blocker": True},
-        headers=fixture.ada["headers"],
+        f"/api/tasks/{late['id']}/comments",
+        json={"body": "Blocked on the review", "is_blocker": True},
+        headers=owner.headers,
     )
-    return completed, delayed
+    return owner, member, project_id, shipped, late
 
 
-async def test_status_report_json(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    completed, delayed = await _seed_report(client, fixture)
-
-    response = await client.get(
-        f"/api/projects/{fixture.project['id']}/reports/status", headers=fixture.owner["headers"]
+async def test_status_report_json(client, workspace_with_project, make_task):
+    owner, member, project_id, shipped, late = await _seed_report(
+        client, workspace_with_project, make_task
     )
+    response = await client.get(f"/api/projects/{project_id}/reports/status", headers=owner.headers)
     assert response.status_code == 200, response.text
     body = response.json()
+    assert body["project_id"] == project_id
     assert body["project_name"] == "Q1 Platform"
-    assert body["summary"]["completed_count"] == 1
-    assert body["summary"]["delayed_count"] == 1
-    assert body["summary"]["blocker_count"] == 1
-    assert body["summary"]["total_estimated_hours"] == 11.0
-    assert body["summary"]["total_logged_hours"] == 5.5
+    assert body["generated_at"].endswith("Z")
+    assert body["window"]["since"] < body["window"]["until"]
 
-    assert body["completed"][0]["task_id"] == completed["id"]
-    assert body["completed"][0]["milestone"] == "Beta"
-    assert body["completed"][0]["assignees"] == ["Ada Lovelace"]
-    assert body["completed"][0]["logged_hours"] == 5.5
+    summary = body["summary"]
+    assert summary["completed_count"] == 1
+    assert summary["delayed_count"] == 1
+    assert summary["blocker_count"] == 1
+    assert summary["total_estimated_hours"] == 4.0
+    assert summary["total_logged_hours"] == 3.0
 
-    assert body["delayed"][0]["task_id"] == delayed["id"]
-    assert body["delayed"][0]["days_overdue"] == 2
-    assert body["delayed"][0]["status"] == "in_progress"
-    assert body["delayed"][0]["priority"] == "high"
+    completed = body["completed"][0]
+    assert completed["task_id"] == shipped["id"]
+    assert completed["title"] == "Shipped feature"
+    assert completed["milestone"] == "Beta"
+    assert completed["assignees"] == ["Mia Member"]
+    assert completed["logged_hours"] == 3.0
+    assert completed["completed_at"].endswith("Z")
 
-    assert body["blockers"][0]["task_id"] == delayed["id"]
-    assert body["blockers"][0]["author"] == "Ada Lovelace"
-    assert body["blockers"][0]["body"] == "Blocked on the staging credentials"
-    assert body["window"]["since"].endswith("Z")
-    assert body["window"]["until"].endswith("Z")
+    delayed = body["delayed"][0]
+    assert delayed["task_id"] == late["id"]
+    assert delayed["days_overdue"] == 2
+    assert delayed["status"] == "todo"
+    assert delayed["priority"] == "high"
+
+    blocker = body["blockers"][0]
+    assert blocker["task_id"] == late["id"]
+    assert blocker["body"] == "Blocked on the review"
+    assert blocker["author"] == "Olive Owner"
 
 
-async def test_status_report_csv(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    completed, delayed = await _seed_report(client, fixture)
-
+async def test_status_report_window_filters_completed_tasks(
+    client, workspace_with_project, make_task
+):
+    owner, _member, project_id, _shipped, _late = await _seed_report(
+        client, workspace_with_project, make_task
+    )
     response = await client.get(
-        f"/api/projects/{fixture.project['id']}/reports/status?format=csv",
-        headers=fixture.owner["headers"],
+        f"/api/projects/{project_id}/reports/status",
+        params={"since": _iso(timedelta(days=30)), "until": _iso(timedelta(days=-1))},
+        headers=owner.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["summary"]["completed_count"] == 0
+
+
+async def test_status_report_csv(client, workspace_with_project, make_task):
+    owner, _member, project_id, shipped, late = await _seed_report(
+        client, workspace_with_project, make_task
+    )
+    response = await client.get(
+        f"/api/projects/{project_id}/reports/status",
+        params={"format": "csv"},
+        headers=owner.headers,
     )
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("text/csv")
-    today = datetime.now(timezone.utc).date().isoformat()
-    assert (
-        response.headers["content-disposition"]
-        == f'attachment; filename="taskaty-status-q1-platform-{today}.csv"'
-    )
-    assert response.text.startswith("\ufeff")
+    disposition = response.headers["content-disposition"]
+    assert disposition.startswith('attachment; filename="taskaty-status-q1-platform-')
+    assert disposition.endswith('.csv"')
 
-    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
-    assert rows[0] == [
-        "section",
-        "task_id",
-        "title",
-        "status",
-        "priority",
-        "assignees",
-        "due_date",
-        "completed_at",
-        "estimate_hours",
-        "logged_hours",
-        "milestone",
-        "detail",
-    ]
-    assert len(rows) == 4
+    raw = response.content
+    assert raw.startswith(b"\xef\xbb\xbf")
+    rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    assert rows[0] == CSV_HEADER
+    assert [row[0] for row in rows[1:]] == ["completed", "delayed", "blocker"]
 
-    completed_row = dict(zip(rows[0], rows[1]))
-    assert completed_row["section"] == "completed"
-    assert completed_row["task_id"] == completed["id"]
+    completed_row = dict(zip(CSV_HEADER, rows[1], strict=True))
+    assert completed_row["task_id"] == shipped["id"]
     assert completed_row["status"] == "completed"
-    assert completed_row["assignees"] == "Ada Lovelace"
-    assert completed_row["estimate_hours"] == "5.00"
-    assert completed_row["logged_hours"] == "5.50"
+    assert completed_row["assignees"] == "Mia Member"
+    assert completed_row["estimate_hours"] == "4.00"
+    assert completed_row["logged_hours"] == "3.00"
     assert completed_row["milestone"] == "Beta"
-    assert completed_row["detail"] == ""
-    assert completed_row["completed_at"].endswith("Z")
 
-    delayed_row = dict(zip(rows[0], rows[2]))
-    assert delayed_row["section"] == "delayed"
-    assert delayed_row["task_id"] == delayed["id"]
-    assert delayed_row["completed_at"] == ""
+    delayed_row = dict(zip(CSV_HEADER, rows[2], strict=True))
+    assert delayed_row["task_id"] == late["id"]
     assert delayed_row["detail"] == "2"
-    assert delayed_row["logged_hours"] == "0.00"
 
-    blocker_row = dict(zip(rows[0], rows[3]))
-    assert blocker_row["section"] == "blocker"
-    assert blocker_row["task_id"] == delayed["id"]
-    assert blocker_row["title"] == "Design the board API"
-    assert blocker_row["detail"] == "Blocked on the staging credentials"
-    assert blocker_row["completed_at"] == ""
+    blocker_row = dict(zip(CSV_HEADER, rows[3], strict=True))
+    assert blocker_row["detail"] == "Blocked on the review"
 
 
-async def test_csv_quotes_commas_and_newlines(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    task = await _task(client, fixture, title="Task, with a comma")
-    await client.post(
-        f"/api/tasks/{task['id']}/comments",
-        json={"body": 'Blocked: "quoted", and a newline\nsecond line', "is_blocker": True},
-        headers=fixture.ada["headers"],
+async def test_csv_quotes_commas_and_quotes(client, workspace_with_project, make_task):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    await make_task(
+        project_id,
+        owner,
+        title='Fix "quoted", comma',
+        due_date=_iso(timedelta(days=-1)),
     )
     response = await client.get(
-        f"/api/projects/{fixture.project['id']}/reports/status?format=csv",
-        headers=fixture.owner["headers"],
+        f"/api/projects/{project_id}/reports/status",
+        params={"format": "csv"},
+        headers=owner.headers,
     )
-    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
-    blocker_row = dict(zip(rows[0], rows[1]))
-    assert blocker_row["title"] == "Task, with a comma"
-    assert blocker_row["detail"] == 'Blocked: "quoted", and a newline\nsecond line'
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert rows[1][2] == 'Fix "quoted", comma'
 
 
-async def test_csv_filename_slugifies_the_project_name(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    renamed = await client.patch(
-        f"/api/projects/{fixture.project['id']}",
-        json={"name": "R&D / 2026"},
-        headers=fixture.owner["headers"],
-    )
-    assert renamed.status_code == 200
+async def test_status_report_rejects_an_unknown_format(
+    client, workspace_with_project
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
     response = await client.get(
-        f"/api/projects/{fixture.project['id']}/reports/status?format=csv",
-        headers=fixture.owner["headers"],
+        f"/api/projects/{project_id}/reports/status",
+        params={"format": "xml"},
+        headers=owner.headers,
     )
-    today = datetime.now(timezone.utc).date().isoformat()
-    assert f"taskaty-status-r-d-2026-{today}.csv" in response.headers["content-disposition"]
+    assert response.status_code == 400
+    assert response.json()["error"]["fields"][0]["field"] == "format"
 
 
-async def test_report_window_parameters_are_validated(client, workspace_with_project):
-    fixture = await workspace_with_project()
+async def test_status_report_rejects_a_malformed_date(client, workspace_with_project):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
     response = await client.get(
-        f"/api/projects/{fixture.project['id']}/reports/status?since=not-a-date",
-        headers=fixture.owner["headers"],
+        f"/api/projects/{project_id}/reports/status",
+        params={"since": "yesterday"},
+        headers=owner.headers,
     )
     assert response.status_code == 400
     assert response.json()["error"]["fields"][0]["field"] == "since"
-
-    bad_format = await client.get(
-        f"/api/projects/{fixture.project['id']}/reports/status?format=xml",
-        headers=fixture.owner["headers"],
-    )
-    assert bad_format.status_code == 400

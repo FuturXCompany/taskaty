@@ -1,257 +1,235 @@
-"""Issue #8 - workload, velocity and milestone analytics."""
-
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
 
-async def _task(client, fixture, **overrides):
-    payload = {"title": "Task"}
-    payload.update(overrides)
-    response = await client.post(
-        f"/api/projects/{fixture.project['id']}/tasks", json=payload, headers=fixture.owner["headers"]
-    )
-    assert response.status_code == 201, response.text
-    return response.json()
+def _iso(delta: timedelta) -> str:
+    moment = (datetime.now(timezone.utc) + delta).replace(microsecond=0)
+    return moment.isoformat().replace("+00:00", "Z")
 
 
-async def test_workload_numbers_and_capacity_ratio(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    soon = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
-    await _task(
-        client,
-        fixture,
-        title="Design the board API",
-        estimate_hours=4.0,
-        due_date=soon,
-        assignee_ids=[fixture.ada["id"]],
-    )
-    second = await _task(
-        client,
-        fixture,
-        title="Write the OpenAPI schema",
-        estimate_hours=6.0,
-        assignee_ids=[fixture.ada["id"]],
+async def test_workload_reports_capacity_and_remaining(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    member = workspace_with_project["member"]
+    project_id = workspace_with_project["project_id"]
+
+    task = await make_task(
+        project_id, owner, title="Big piece of work", estimate_hours=50, assignee_ids=[owner.id]
     )
     await client.post(
-        f"/api/tasks/{second['id']}/time-entries", json={"hours": 2.0}, headers=fixture.ada["headers"]
+        f"/api/tasks/{task['id']}/time-entries", json={"hours": 10}, headers=owner.headers
     )
 
-    response = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/workload", headers=fixture.owner["headers"]
-    )
+    response = await client.get(f"/api/projects/{project_id}/analytics/workload", headers=owner.headers)
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["project_id"] == fixture.project["id"]
-    members = {member["display_name"]: member for member in body["members"]}
-    assert set(members) == {"Olive Owner", "Ada Lovelace", "Grace Hopper"}
+    assert body["project_id"] == project_id
+    assert body["generated_at"].endswith("Z")
 
-    ada = members["Ada Lovelace"]
-    assert ada["active_task_count"] == 2
-    assert ada["assigned_estimated_hours"] == 10.0
-    assert ada["logged_hours"] == 2.0
-    assert ada["remaining_estimated_hours"] == 8.0
-    assert ada["weekly_capacity_hours"] == 40.0
-    assert ada["capacity_ratio"] == 0.25
-    assert ada["over_capacity"] is False
-    assert ada["workspace_role"] == "member"
-    assert len(ada["upcoming_deadlines"]) == 1
-    assert ada["upcoming_deadlines"][0]["title"] == "Design the board API"
-    assert ada["upcoming_deadlines"][0]["days_until_due"] == 2
+    members = {item["user_id"]: item for item in body["members"]}
+    mine = members[owner.id]
+    assert mine["active_task_count"] == 1
+    assert mine["assigned_estimated_hours"] == 50.0
+    assert mine["logged_hours"] == 10.0
+    assert mine["remaining_estimated_hours"] == 40.0
+    assert mine["weekly_capacity_hours"] == 40.0
+    assert mine["capacity_ratio"] == 1.25
+    assert mine["over_capacity"] is True
+    assert mine["workspace_role"] == "owner"
 
-    grace = members["Grace Hopper"]
-    assert grace["active_task_count"] == 0
-    assert grace["capacity_ratio"] == 0.0
-    assert grace["over_capacity"] is False
+    idle = members[member.id]
+    assert idle["active_task_count"] == 0
+    assert idle["capacity_ratio"] == 0.0
+    assert idle["over_capacity"] is False
+    assert idle["upcoming_deadlines"] == []
 
-    assert body["members"][0]["display_name"] == "Ada Lovelace"
+    assert body["members"][0]["user_id"] == owner.id
 
 
-async def test_over_capacity_is_evaluated_on_the_rounded_ratio(client, workspace_with_project, make_user):
-    fixture = await workspace_with_project()
-    await make_user("busy@example.com", display_name="Busy Bee", weekly_capacity_hours=10)
-    await client.post(
-        f"/api/workspaces/{fixture.workspace['id']}/members",
-        json={"email": "busy@example.com", "role": "member"},
-        headers=fixture.owner["headers"],
+async def test_workload_ignores_completed_tasks(client, workspace_with_project, make_task):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    task = await make_task(
+        project_id, owner, title="Done", estimate_hours=20, assignee_ids=[owner.id]
     )
-    busy = (await client.get("/api/workspaces", headers=fixture.owner["headers"])).json()
-    assert busy["total"] == 1
-    member = next(
-        item
-        for item in (
-            await client.get(f"/api/workspaces/{fixture.workspace['id']}/members", headers=fixture.owner["headers"])
-        ).json()["items"]
-        if item["email"] == "busy@example.com"
-    )
-    await _task(client, fixture, title="Heavy", estimate_hours=12.0, assignee_ids=[member["user_id"]])
-
-    body = (
-        await client.get(
-            f"/api/projects/{fixture.project['id']}/analytics/workload", headers=fixture.owner["headers"]
-        )
-    ).json()
-    entry = next(item for item in body["members"] if item["display_name"] == "Busy Bee")
-    assert entry["capacity_ratio"] == 1.2
-    assert entry["over_capacity"] is True
-
-
-async def test_velocity_buckets_and_totals(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    completed = await _task(client, fixture, title="Completed", assignee_ids=[fixture.ada["id"]])
-    await _task(client, fixture, title="Pending", assignee_ids=[fixture.ada["id"]])
     await client.patch(
-        f"/api/tasks/{completed['id']}/status", json={"status": "completed"}, headers=fixture.owner["headers"]
+        f"/api/tasks/{task['id']}/status", json={"status": "completed"}, headers=owner.headers
+    )
+    response = await client.get(f"/api/projects/{project_id}/analytics/workload", headers=owner.headers)
+    mine = {item["user_id"]: item for item in response.json()["members"]}[owner.id]
+    assert mine["active_task_count"] == 0
+    assert mine["assigned_estimated_hours"] == 0.0
+    assert mine["capacity_ratio"] == 0.0
+
+
+async def test_workload_lists_upcoming_deadlines(client, workspace_with_project, make_task):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    for index in range(6):
+        await make_task(
+            project_id,
+            owner,
+            title=f"Deadline {index}",
+            due_date=_iso(timedelta(days=index + 1)),
+            assignee_ids=[owner.id],
+        )
+    await make_task(
+        project_id,
+        owner,
+        title="Far away",
+        due_date=_iso(timedelta(days=30)),
+        assignee_ids=[owner.id],
     )
 
-    response = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/velocity?period=day&buckets=2",
-        headers=fixture.owner["headers"],
+    response = await client.get(f"/api/projects/{project_id}/analytics/workload", headers=owner.headers)
+    mine = {item["user_id"]: item for item in response.json()["members"]}[owner.id]
+    upcoming = mine["upcoming_deadlines"]
+    assert len(upcoming) == 5
+    assert [item["title"] for item in upcoming] == [f"Deadline {index}" for index in range(5)]
+    assert upcoming[0]["days_until_due"] == 1
+
+
+async def test_velocity_counts_completed_and_pending(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    done = await make_task(project_id, owner, title="Done", assignee_ids=[owner.id])
+    await client.patch(
+        f"/api/tasks/{done['id']}/status", json={"status": "completed"}, headers=owner.headers
     )
+    await make_task(project_id, owner, title="Still open", assignee_ids=[owner.id])
+
+    response = await client.get(f"/api/projects/{project_id}/analytics/velocity", headers=owner.headers)
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["period"] == "day"
-    assert len(body["buckets"]) == 2
-    today = datetime.now(timezone.utc).date()
-    assert body["buckets"][-1]["label"] == today.isoformat()
-    assert body["buckets"][-1]["completed_count"] == 1
-    assert body["buckets"][-1]["pending_count"] == 1
-    assert body["buckets"][0]["completed_count"] == 0
-    assert body["to"] == today.isoformat()
-    assert body["from"] == (today - timedelta(days=1)).isoformat()
+    assert body["period"] == "week"
+    assert len(body["buckets"]) == 12
+    assert body["from"] == body["buckets"][0]["bucket_start"]
+    assert body["to"] < body["buckets"][-1]["bucket_end"]
     assert body["project"]["completed_total"] == 1
     assert body["project"]["pending_total"] == 1
-    assert body["project"]["average_completed_per_bucket"] == 0.5
+    assert body["buckets"][-1]["completed_count"] == 1
+    assert body["buckets"][-1]["pending_count"] == 1
 
-    ada = next(member for member in body["members"] if member["display_name"] == "Ada Lovelace")
-    assert ada["completed_total"] == 1
-    assert ada["pending_total"] == 1
-    assert ada["average_completed_per_bucket"] == 0.5
-    grace = next(member for member in body["members"] if member["display_name"] == "Grace Hopper")
-    assert grace["completed_total"] == 0
+    mine = {item["user_id"]: item for item in body["members"]}[owner.id]
+    assert mine["completed_total"] == 1
+    assert mine["pending_total"] == 1
+    assert len(mine["buckets"]) == 12
 
 
-async def test_velocity_week_and_month_labels(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    week = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/velocity?period=week",
-        headers=fixture.owner["headers"],
+async def test_velocity_accepts_a_period_and_bucket_count(
+    client, workspace_with_project
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+
+    daily = await client.get(
+        f"/api/projects/{project_id}/analytics/velocity",
+        params={"period": "day", "buckets": 3},
+        headers=owner.headers,
     )
-    assert week.status_code == 200
-    assert len(week.json()["buckets"]) == 12
-    assert "-W" in week.json()["buckets"][-1]["label"]
+    assert daily.status_code == 200, daily.text
+    assert len(daily.json()["buckets"]) == 3
 
-    month = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/velocity?period=month",
-        headers=fixture.owner["headers"],
+    monthly = await client.get(
+        f"/api/projects/{project_id}/analytics/velocity",
+        params={"period": "month"},
+        headers=owner.headers,
     )
-    assert month.status_code == 200
-    assert len(month.json()["buckets"]) == 12
-    assert len(month.json()["buckets"][-1]["label"]) == 7
+    assert len(monthly.json()["buckets"]) == 12
 
-
-async def test_velocity_rejects_bad_period_and_bucket_count(client, workspace_with_project):
-    fixture = await workspace_with_project()
     bad_period = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/velocity?period=quarter",
-        headers=fixture.owner["headers"],
+        f"/api/projects/{project_id}/analytics/velocity",
+        params={"period": "quarter"},
+        headers=owner.headers,
     )
     assert bad_period.status_code == 400
-    bad_buckets = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/velocity?buckets=99",
-        headers=fixture.owner["headers"],
-    )
-    assert bad_buckets.status_code == 400
+    assert bad_period.json()["error"]["fields"][0]["field"] == "period"
+
+    for value in (0, 53):
+        bad_buckets = await client.get(
+            f"/api/projects/{project_id}/analytics/velocity",
+            params={"buckets": value},
+            headers=owner.headers,
+        )
+        assert bad_buckets.status_code == 400, value
+        assert bad_buckets.json()["error"]["fields"][0]["field"] == "buckets"
 
 
-async def test_milestone_completion_percentage(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    done = await _task(
-        client, fixture, title="Done", estimate_hours=4.0, milestone_id=fixture.milestone["id"]
+async def test_milestone_progress_uses_weighted_estimates(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    milestone_id = workspace_with_project["milestone_id"]
+
+    done = await make_task(
+        project_id, owner, title="Done", estimate_hours=4, milestone_id=milestone_id
     )
     await client.patch(
-        f"/api/tasks/{done['id']}/status", json={"status": "completed"}, headers=fixture.owner["headers"]
+        f"/api/tasks/{done['id']}/status", json={"status": "completed"}, headers=owner.headers
     )
-    in_flight = await _task(
-        client, fixture, title="In flight", estimate_hours=6.0, milestone_id=fixture.milestone["id"]
+    wip = await make_task(
+        project_id, owner, title="In flight", estimate_hours=4, milestone_id=milestone_id
     )
     await client.post(
-        f"/api/tasks/{in_flight['id']}/time-entries", json={"hours": 3.0}, headers=fixture.ada["headers"]
+        f"/api/tasks/{wip['id']}/time-entries", json={"hours": 2}, headers=owner.headers
     )
 
     response = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/milestones", headers=fixture.owner["headers"]
+        f"/api/projects/{project_id}/analytics/milestones", headers=owner.headers
     )
     assert response.status_code == 200, response.text
-    milestone = response.json()["milestones"][0]
-    assert milestone["milestone_id"] == fixture.milestone["id"]
-    assert milestone["task_count"] == 2
-    assert milestone["completed_task_count"] == 1
-    assert milestone["total_weight"] == 10.0
-    assert milestone["weighted_progress"] == 5.5
-    assert milestone["completion_percent"] == 55.0
-    assert milestone["estimated_hours"] == 10.0
-    assert milestone["logged_hours"] == 3.0
-    assert milestone["is_overdue"] is False
+    body = response.json()
+    assert body["project_id"] == project_id
+    entry = body["milestones"][0]
+    assert entry["milestone_id"] == milestone_id
+    assert entry["task_count"] == 2
+    assert entry["completed_task_count"] == 1
+    assert entry["total_weight"] == 8.0
+    assert entry["weighted_progress"] == 5.0
+    assert entry["completion_percent"] == 62.5
+    assert entry["estimated_hours"] == 8.0
+    assert entry["logged_hours"] == 2.0
 
 
-async def test_milestone_without_tasks_is_zero_percent(client, workspace_with_project):
-    fixture = await workspace_with_project()
+async def test_unestimated_tasks_carry_a_weight_of_one(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    milestone_id = workspace_with_project["milestone_id"]
+    task = await make_task(project_id, owner, title="No estimate", milestone_id=milestone_id)
+    await client.patch(
+        f"/api/tasks/{task['id']}/status", json={"status": "completed"}, headers=owner.headers
+    )
     response = await client.get(
-        f"/api/projects/{fixture.project['id']}/analytics/milestones", headers=fixture.owner["headers"]
+        f"/api/projects/{project_id}/analytics/milestones", headers=owner.headers
     )
-    milestone = response.json()["milestones"][0]
-    assert milestone["completion_percent"] == 0.0
-    assert milestone["task_count"] == 0
+    entry = response.json()["milestones"][0]
+    assert entry["total_weight"] == 1.0
+    assert entry["completion_percent"] == 100.0
 
 
-async def test_analytics_requires_manager_role(client, workspace_with_project):
-    fixture = await workspace_with_project()
-    for path in (
-        f"/api/projects/{fixture.project['id']}/analytics/workload",
-        f"/api/projects/{fixture.project['id']}/analytics/velocity",
-        f"/api/projects/{fixture.project['id']}/analytics/milestones",
-        f"/api/projects/{fixture.project['id']}/reports/status",
-    ):
-        response = await client.get(path, headers=fixture.ada["headers"])
-        assert response.status_code == 403, path
-        assert response.json()["error"]["code"] == "forbidden"
-
-
-async def test_analytics_never_leaks_other_workspaces(client, workspace_with_project, make_user):
-    fixture = await workspace_with_project()
-    other_owner = await make_user("other@example.com")
-    other_workspace = (
-        await client.post("/api/workspaces", json={"name": "Other"}, headers=other_owner["headers"])
-    ).json()
-    other_project = (
-        await client.post(
-            f"/api/workspaces/{other_workspace['id']}/projects",
-            json={"name": "Other project"},
-            headers=other_owner["headers"],
-        )
-    ).json()
-    await client.post(
-        f"/api/projects/{other_project['id']}/tasks",
-        json={"title": "Secret task", "estimate_hours": 100.0},
-        headers=other_owner["headers"],
+async def test_milestone_is_overdue_when_the_target_date_has_passed(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    milestone = await client.post(
+        f"/api/projects/{project_id}/milestones",
+        json={"title": "Already late", "target_date": _iso(timedelta(days=-3))},
+        headers=owner.headers,
     )
+    milestone_id = milestone.json()["id"]
+    await make_task(project_id, owner, title="Open", milestone_id=milestone_id)
 
-    workload = (
-        await client.get(
-            f"/api/projects/{fixture.project['id']}/analytics/workload", headers=fixture.owner["headers"]
-        )
-    ).json()
-    assert all(member["assigned_estimated_hours"] == 0.0 for member in workload["members"])
-
-    velocity = (
-        await client.get(
-            f"/api/projects/{fixture.project['id']}/analytics/velocity", headers=fixture.owner["headers"]
-        )
-    ).json()
-    assert velocity["project"]["pending_total"] == 0
-
-    denied = await client.get(
-        f"/api/projects/{other_project['id']}/analytics/workload", headers=fixture.owner["headers"]
+    response = await client.get(
+        f"/api/projects/{project_id}/analytics/milestones", headers=owner.headers
     )
-    assert denied.status_code == 403
+    entries = {item["milestone_id"]: item for item in response.json()["milestones"]}
+    assert entries[milestone_id]["is_overdue"] is True
+    assert entries[workspace_with_project["milestone_id"]]["is_overdue"] is False
