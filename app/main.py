@@ -39,7 +39,8 @@ def _run_migrations(settings: Settings) -> None:
         from alembic.config import Config
 
         config = Config(str(ini))
-        config.set_main_option("sqlalchemy.url", settings.database_url)
+        # configparser treats % as interpolation, so a URL-encoded password must be escaped.
+        config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
         command.upgrade(config, "head")
     except Exception:  # pragma: no cover - startup should not fail on a migration retry
         logger.warning("Could not run database migrations at startup", exc_info=True)

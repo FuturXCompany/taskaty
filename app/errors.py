@@ -29,10 +29,7 @@ class ApiError(Exception):
 
 
 def error_body(code: str, message: str, fields: list[dict[str, str]] | None = None) -> dict[str, Any]:
-    body: dict[str, Any] = {"code": code, "message": message}
-    if fields:
-        body["fields"] = fields
-    return {"error": body}
+    return {"error": {"code": code, "message": message, "fields": list(fields or [])}}
 
 
 _STATUS_CODES = {
