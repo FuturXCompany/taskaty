@@ -85,6 +85,36 @@ async def test_overdue_tasks_are_flagged_and_managers_notified(
     assert "overdue" in types
 
 
+async def test_overdue_notification_reaches_a_global_project_manager(
+    client, workspace_with_project, make_task, make_user
+):
+    owner = workspace_with_project["owner"]
+    workspace_id = workspace_with_project["workspace_id"]
+    project_id = workspace_with_project["project_id"]
+    admin = await make_user("admin@example.com", "Ada Admin", role="admin")
+    planner = await make_user("planner@example.com", "Pat Planner", role="project_manager")
+    await client.post(
+        f"/api/workspaces/{workspace_id}/members",
+        json={"email": planner.email, "role": "member"},
+        headers=owner.headers,
+    )
+
+    await make_task(project_id, owner, title="Late", due_date=_iso(timedelta(hours=1)))
+    later = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(microsecond=0)
+    response = await client.post(
+        "/api/jobs/deadline-alerts",
+        json={"now": later.isoformat().replace("+00:00", "Z")},
+        headers=admin.headers,
+    )
+    assert response.status_code == 200, response.text
+    # The owner and the global project_manager are both managers of the workspace.
+    assert response.json()["overdue_notifications_created"] == 2
+
+    feed = await client.get("/api/notifications", headers=planner.headers)
+    types = [item["type"] for item in feed.json()["items"]]
+    assert "overdue" in types
+
+
 async def test_a_second_run_does_not_duplicate_notifications(
     client, workspace_with_project, make_task, make_user
 ):
