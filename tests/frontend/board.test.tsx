@@ -261,20 +261,33 @@ describe('project board', () => {
     renderProject()
     await screen.findByText('Design the board API')
 
-    await dragCardOneColumnRight('Design the board API')
+    ;(globalThis as any).__dragDiagnostic = null
 
-    const columns = Array.from(document.querySelectorAll('[data-column-status]')).map((el) => ({
-      status: el.getAttribute('data-column-status'),
-      tasks: Array.from(el.querySelectorAll('[data-task-id]')).map((node) =>
-        node.getAttribute('data-task-id'),
-      ),
-    }))
+    const handle = screen.getByRole('button', { name: 'Move Design the board API' })
+    const snapshots: unknown[] = []
+    const snap = (label: string) =>
+      snapshots.push({
+        label,
+        pressed: handle.getAttribute('aria-pressed'),
+        activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
+        getter: (globalThis as any).__dragDiagnostic ?? null,
+      })
+
+    handle.focus()
+    snap('before')
+    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
+    await act(async () => {})
+    snap('after-start')
+    fireEvent.keyDown(handle, { code: 'ArrowRight', key: 'ArrowRight' })
+    await act(async () => {})
+    snap('after-right')
+    fireEvent.keyDown(handle, { code: 'Space', key: ' ' })
+    await act(async () => {})
+    snap('after-drop')
 
     expect({
-      activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
-      columns,
+      snapshots,
       calls: calls.map((call) => `${call.method} ${call.url}`),
-      getter: (globalThis as any).__dragDiagnostic ?? null,
     }).toEqual('DIAGNOSTIC')
   })
 })
