@@ -1,1 +1,1 @@
-"""Background jobs."""
+"""Scheduled background work for Taskaty."""

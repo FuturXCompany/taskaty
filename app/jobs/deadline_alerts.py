@@ -1,18 +1,15 @@
-"""The deadline-alert sweep and its command-line entry point."""
-
 from __future__ import annotations
 
 import argparse
 import json
-import uuid
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
-from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..config import Settings
-from ..db import as_utc, make_engine, make_sessionmaker, utcnow
+from ..config import get_settings
+from ..db import create_engine_from_settings, create_session_factory
 from ..models import (
     NotificationType,
     Project,
@@ -22,108 +19,122 @@ from ..models import (
     WorkspaceMember,
     WorkspaceRole,
 )
-from ..services.notifications import insert_notification_ignore
+from ..models.base import as_utc, iso_utc, utcnow
+from ..services.notifications import insert_deduplicated
 
 
-class AlertRunResult(BaseModel):
+@dataclass
+class AlertRunResult:
     reminders_created: int
     overdue_flagged: int
     overdue_notifications_created: int
     skipped_duplicates: int
     ran_at: datetime
 
+    def as_dict(self) -> dict:
+        return {
+            "reminders_created": self.reminders_created,
+            "overdue_flagged": self.overdue_flagged,
+            "overdue_notifications_created": self.overdue_notifications_created,
+            "skipped_duplicates": self.skipped_duplicates,
+            "ran_at": iso_utc(self.ran_at),
+        }
 
-def _parse_now(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    return as_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
+
+def _manager_ids(session: Session, workspace_id) -> list:
+    return list(
+        session.scalars(
+            select(WorkspaceMember.user_id).where(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.role.in_([WorkspaceRole.OWNER, WorkspaceRole.MANAGER]),
+            )
+        ).all()
+    )
 
 
 def run_deadline_alerts(
     session: Session,
     now: datetime | None = None,
-    reminder_window_hours: int | None = None,
+    settings=None,
+    *,
     commit: bool = True,
 ) -> AlertRunResult:
-    """Run the reminder and overdue sweeps once.
-
-    Every notification carries a recipient-scoped ``dedupe_key``, so running the
-    sweep twice on the same day creates no duplicates.
-    """
+    """One reminder sweep and one overdue sweep over every task (docs/architecture.md 8)."""
+    settings = settings or get_settings()
     now = as_utc(now) or utcnow()
-    if reminder_window_hours is None:
-        reminder_window_hours = Settings().reminder_window_hours
     run_date = now.date().isoformat()
-    horizon = now + timedelta(hours=reminder_window_hours)
+    window_end = now + timedelta(hours=settings.reminder_window_hours)
 
     reminders_created = 0
     overdue_flagged = 0
     overdue_notifications_created = 0
     skipped_duplicates = 0
 
-    reminder_tasks = session.scalars(
-        select(Task).where(
-            Task.status != TaskStatus.COMPLETED.value,
-            Task.due_date.is_not(None),
-            Task.due_date >= now,
-            Task.due_date <= horizon,
-        )
-    ).all()
-    for task in reminder_tasks:
-        assignee_ids = session.scalars(select(TaskAssignee.user_id).where(TaskAssignee.task_id == task.id)).all()
-        for user_id in assignee_ids:
-            values = {
-                "id": uuid.uuid4(),
-                "user_id": user_id,
-                "type": NotificationType.DEADLINE_REMINDER.value,
-                "title": f"Deadline approaching: {task.title}",
-                "body": f"Due {as_utc(task.due_date).strftime('%Y-%m-%d %H:%M UTC')}",
-                "task_id": task.id,
-                "project_id": task.project_id,
-                "dedupe_key": f"deadline_reminder:{task.id}:{user_id}:{run_date}",
-                "created_at": now,
-                "read_at": None,
-            }
-            if insert_notification_ignore(session, values):
-                reminders_created += 1
-            else:
-                skipped_duplicates += 1
-
-    overdue_tasks = session.scalars(
-        select(Task).where(
-            Task.status != TaskStatus.COMPLETED.value,
-            Task.due_date.is_not(None),
-            Task.due_date < now,
-        )
-    ).all()
-    for task in overdue_tasks:
-        if not task.is_overdue:
-            task.is_overdue = True
-            overdue_flagged += 1
-        project = session.get(Project, task.project_id)
-        manager_ids = session.scalars(
-            select(WorkspaceMember.user_id).where(
-                WorkspaceMember.workspace_id == project.workspace_id,
-                WorkspaceMember.role.in_([WorkspaceRole.OWNER.value, WorkspaceRole.MANAGER.value]),
-            )
+    tasks = list(
+        session.scalars(
+            select(Task).where(Task.status != TaskStatus.COMPLETED, Task.due_date.is_not(None))
         ).all()
-        for user_id in manager_ids:
-            values = {
-                "id": uuid.uuid4(),
-                "user_id": user_id,
-                "type": NotificationType.OVERDUE.value,
-                "title": f"Task overdue: {task.title}",
-                "body": f"Was due {as_utc(task.due_date).strftime('%Y-%m-%d %H:%M UTC')}",
-                "task_id": task.id,
-                "project_id": task.project_id,
-                "dedupe_key": f"overdue:{task.id}:{user_id}:{run_date}",
-                "created_at": now,
-                "read_at": None,
-            }
-            if insert_notification_ignore(session, values):
-                overdue_notifications_created += 1
-            else:
-                skipped_duplicates += 1
+    )
+
+    for task in tasks:
+        due_date = as_utc(task.due_date)
+        if due_date is None:
+            continue
+
+        if now <= due_date <= window_end:
+            assignee_ids = list(
+                session.scalars(
+                    select(TaskAssignee.user_id).where(TaskAssignee.task_id == task.id)
+                ).all()
+            )
+            for user_id in assignee_ids:
+                inserted = insert_deduplicated(
+                    session,
+                    {
+                        "id": _new_id(),
+                        "user_id": user_id,
+                        "type": NotificationType.DEADLINE_REMINDER,
+                        "title": f"Due soon: {task.title}",
+                        "body": f"This task is due {iso_utc(due_date)}",
+                        "task_id": task.id,
+                        "project_id": task.project_id,
+                        "dedupe_key": f"deadline_reminder:{task.id}:{user_id}:{run_date}",
+                        "created_at": now,
+                        "read_at": None,
+                    },
+                )
+                if inserted:
+                    reminders_created += 1
+                else:
+                    skipped_duplicates += 1
+
+        if due_date < now:
+            if not task.is_overdue:
+                task.is_overdue = True
+                overdue_flagged += 1
+            project = session.get(Project, task.project_id)
+            if project is None:
+                continue
+            for user_id in _manager_ids(session, project.workspace_id):
+                inserted = insert_deduplicated(
+                    session,
+                    {
+                        "id": _new_id(),
+                        "user_id": user_id,
+                        "type": NotificationType.OVERDUE,
+                        "title": f"Overdue: {task.title}",
+                        "body": f"This task was due {iso_utc(due_date)}",
+                        "task_id": task.id,
+                        "project_id": task.project_id,
+                        "dedupe_key": f"overdue:{task.id}:{user_id}:{run_date}",
+                        "created_at": now,
+                        "read_at": None,
+                    },
+                )
+                if inserted:
+                    overdue_notifications_created += 1
+                else:
+                    skipped_duplicates += 1
 
     if commit:
         session.commit()
@@ -139,27 +150,43 @@ def run_deadline_alerts(
     )
 
 
+def _new_id():
+    import uuid
+
+    return uuid.uuid4()
+
+
+def _parse_now(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the Taskaty deadline-alert sweep once.")
-    parser.add_argument("--now", help="ISO-8601 UTC timestamp to evaluate the sweep at")
-    parser.add_argument("--dry-run", action="store_true", help="Report what would happen without writing")
+    parser = argparse.ArgumentParser(description="Run the Taskaty deadline-alert sweep")
+    parser.add_argument("--now", help="ISO-8601 timestamp to run the sweep at")
+    parser.add_argument("--dry-run", action="store_true", help="Report without writing")
     args = parser.parse_args(argv)
 
-    settings = Settings()
-    engine = make_engine(settings.database_url)
-    session = make_sessionmaker(engine)()
+    settings = get_settings()
+    engine = create_engine_from_settings(settings)
+    session = create_session_factory(engine)()
     try:
         result = run_deadline_alerts(
             session,
             now=_parse_now(args.now),
-            reminder_window_hours=settings.reminder_window_hours,
+            settings=settings,
             commit=not args.dry_run,
         )
+        print(json.dumps(result.as_dict()))
     finally:
         session.close()
-    print(json.dumps(result.model_dump(mode="json"), indent=2))
     return 0
 
 
-if __name__ == "__main__":  # pragma: no cover - CLI entry point
+if __name__ == "__main__":
     raise SystemExit(main())
