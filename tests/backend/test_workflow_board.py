@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import uuid
+
+from sqlalchemy import select
+
+from app.models import TaskStatusChange
+
 
 async def test_status_transition_records_completion(
     client, workspace_with_project, make_task
@@ -46,6 +52,40 @@ async def test_status_transition_rejects_an_unknown_status(
     assert "must be one of" in error["fields"][0]["message"]
 
 
+async def test_a_repeated_status_change_is_still_audited(
+    client, workspace_with_project, make_task, db
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    task = await make_task(project_id, owner, title="Already in progress")
+    await client.patch(
+        f"/api/tasks/{task['id']}/status", json={"status": "in_progress"}, headers=owner.headers
+    )
+
+    repeated = await client.patch(
+        f"/api/tasks/{task['id']}/status",
+        json={"status": "in_progress", "note": "still on it"},
+        headers=owner.headers,
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["status"] == "in_progress"
+
+    db.expire_all()
+    rows = list(
+        db.scalars(
+            select(TaskStatusChange)
+            .where(TaskStatusChange.task_id == uuid.UUID(task["id"]))
+            .order_by(TaskStatusChange.changed_at.asc())
+        ).all()
+    )
+    assert [(row.from_status, row.to_status) for row in rows] == [
+        ("todo", "in_progress"),
+        ("in_progress", "in_progress"),
+    ]
+    assert rows[-1].note == "still on it"
+    assert rows[-1].changed_by == uuid.UUID(owner.id)
+
+
 async def test_under_review_notifies_assignees_and_managers(
     client, workspace_with_project, make_task
 ):
@@ -64,6 +104,29 @@ async def test_under_review_notifies_assignees_and_managers(
 
     owner_feed = await client.get("/api/notifications", headers=owner.headers)
     assert all(item["type"] != "review_requested" for item in owner_feed.json()["items"])
+
+
+async def test_under_review_notifies_a_global_project_manager(
+    client, workspace_with_project, make_task, make_user
+):
+    owner = workspace_with_project["owner"]
+    workspace_id = workspace_with_project["workspace_id"]
+    project_id = workspace_with_project["project_id"]
+    planner = await make_user("planner@example.com", "Pat Planner", role="project_manager")
+    await client.post(
+        f"/api/workspaces/{workspace_id}/members",
+        json={"email": planner.email, "role": "member"},
+        headers=owner.headers,
+    )
+    task = await make_task(project_id, owner, title="Needs a look")
+
+    await client.patch(
+        f"/api/tasks/{task['id']}/status", json={"status": "under_review"}, headers=owner.headers
+    )
+
+    feed = await client.get("/api/notifications", headers=planner.headers)
+    types = [item["type"] for item in feed.json()["items"]]
+    assert "review_requested" in types
 
 
 async def test_board_has_four_columns_in_workflow_order(
@@ -191,6 +254,49 @@ async def test_list_view_sorts_and_filters(client, workspace_with_project, make_
     )
     assert paged.json()["total"] == 3
     assert len(paged.json()["items"]) == 2
+
+
+async def test_timeline_view_returns_the_same_cards_with_a_start_date(
+    client, workspace_with_project, make_task
+):
+    owner = workspace_with_project["owner"]
+    project_id = workspace_with_project["project_id"]
+    await make_task(
+        project_id,
+        owner,
+        title="Later",
+        start_date="2026-03-02T00:00:00Z",
+        due_date="2026-03-09T00:00:00Z",
+    )
+    await make_task(project_id, owner, title="Sooner", due_date="2026-03-05T00:00:00Z")
+    await make_task(project_id, owner, title="No dates")
+
+    response = await client.get(
+        f"/api/projects/{project_id}/tasks", params={"view": "timeline"}, headers=owner.headers
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 3
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    # The timeline defaults to due_date ASC with undated tasks last.
+    assert [item["title"] for item in body["items"]] == ["Sooner", "Later", "No dates"]
+
+    cards = {item["title"]: item for item in body["items"]}
+    assert cards["Later"]["start_date"] == "2026-03-02T00:00:00Z"
+    assert cards["Later"]["due_date"] == "2026-03-09T00:00:00Z"
+    assert cards["Sooner"]["due_date"] == "2026-03-05T00:00:00Z"
+    assert cards["No dates"]["due_date"] is None
+    # Every card carries a start_date so the timeline can place it on a bar: a task
+    # without an explicit one falls back to the UTC date of created_at.
+    for card in body["items"]:
+        assert card["start_date"].endswith("T00:00:00Z")
+
+    listed = await client.get(
+        f"/api/projects/{project_id}/tasks", params={"view": "list"}, headers=owner.headers
+    )
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["items"] == body["items"]
 
 
 async def test_list_view_rejects_unknown_sort_and_view(
