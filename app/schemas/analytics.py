@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 
+from pydantic import ConfigDict, Field
+
 from .common import StrictModel
 
 
@@ -62,10 +64,12 @@ class VelocityMember(StrictModel):
 
 
 class VelocityReport(StrictModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
     project_id: uuid.UUID
     period: str
-    from_date: date
-    to_date: date
+    from_date: date = Field(alias="from")
+    to_date: date = Field(alias="to")
     buckets: list[VelocityBucket]
     project: VelocityTotals
     members: list[VelocityMember]
