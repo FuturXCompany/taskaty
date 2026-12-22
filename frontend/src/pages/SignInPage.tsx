@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import { toApiError } from '../api/client'
 import { useAuth } from '../auth/AuthProvider'
@@ -33,7 +33,7 @@ export function SignInPage() {
 
   if (status === 'authenticated') return <Navigate to={redirectTo} replace />
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     const found = validateSignIn(email, password)
     setErrors(found)

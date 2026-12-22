@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { toApiError } from '../api/client'
 import { createWorkspace, listWorkspaces } from '../api/workspaces'
@@ -16,7 +16,7 @@ export function WorkspacesPage() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!name.trim()) {
       setError('Give the workspace a name.')
@@ -96,8 +96,7 @@ export function WorkspacesPage() {
                     <p className="card__meta">{workspace.description}</p>
                   ) : null}
                   <p className="card__meta" style={{ marginTop: 8 }}>
-                    {workspace.project_count} projects · {workspace.member_count} members · your role:{' '}
-                    {workspace.role}
+                    {`${workspace.project_count} projects · ${workspace.member_count} members · your role: ${workspace.role}`}
                   </p>
                 </article>
               ))}

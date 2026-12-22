@@ -61,7 +61,9 @@ describe('workspace overview', () => {
 
     expect(await screen.findByText('Platform')).toBeInTheDocument()
     expect(screen.getByText('Mobile App')).toBeInTheDocument()
-    expect(screen.getByText(/2 projects · 3 members · your role:owner/)).toBeInTheDocument()
+    expect(
+      screen.getByText('2 projects · 3 members · your role: owner'),
+    ).toBeInTheDocument()
   })
 
   it('creates a workspace and reloads the list', async () => {

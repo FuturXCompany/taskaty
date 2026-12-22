@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { toApiError } from '../../api/client'
 import { createMilestone, getProject } from '../../api/projects'
 import { useApi } from '../../hooks/useApi'
@@ -21,7 +21,7 @@ export function ProjectMilestones({ projectId, canManage }: ProjectMilestonesPro
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!title.trim()) {
       setError('Give the milestone a title.')
@@ -62,7 +62,7 @@ export function ProjectMilestones({ projectId, canManage }: ProjectMilestonesPro
           {milestones.map((milestone) => (
             <li key={milestone.id}>
               <strong>{milestone.title}</strong>{' '}
-              <span className="card__meta">target {formatDate(milestone.target_date)}</span>
+              <span className="card__meta">{`target ${formatDate(milestone.target_date)}`}</span>
             </li>
           ))}
         </ul>

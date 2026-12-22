@@ -1,5 +1,5 @@
-import { useDroppable } from '@dnd-kit/core'
-import type { BoardColumnData, TaskStatus } from '../../api/types'
+import { useDraggable, useDroppable } from '@dnd-kit/core'
+import type { BoardColumnData, TaskCardData, TaskStatus } from '../../api/types'
 import { TaskCard } from './TaskCard'
 
 export interface BoardColumnProps {
@@ -41,9 +41,6 @@ export function BoardColumn({ column, onOpenTask, onChangeStatus, dragEnabled }:
     </section>
   )
 }
-
-import { useDraggable } from '@dnd-kit/core'
-import type { TaskCardData } from '../../api/types'
 
 interface DraggableTaskCardProps {
   task: TaskCardData

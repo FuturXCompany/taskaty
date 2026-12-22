@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { useApi } from '../../hooks/useApi'
 import { toApiError } from '../../api/client'
 import { listComments } from '../../api/comments'
 import { approveTask, getTask } from '../../api/tasks'
 import { createTimeEntry, getActiveTimer, listTimeEntries } from '../../api/timeEntries'
-import type { Comment, TaskDetail } from '../../api/types'
+import type { TaskDetail } from '../../api/types'
 import { PRIORITY_LABELS, STATUS_LABELS, formatDate, formatHours } from '../../lib/format'
 import { AttachmentList } from '../task/AttachmentList'
 import { CommentThread } from '../task/CommentThread'
@@ -56,7 +56,7 @@ export function TaskDrawer({ taskId, onClose, onChanged }: TaskDrawerProps) {
     }
   }
 
-  const handleLogTime = async (event: React.FormEvent) => {
+  const handleLogTime = async (event: FormEvent) => {
     event.preventDefault()
     const value = Number(hours)
     if (!Number.isFinite(value) || value <= 0) {
@@ -76,11 +76,10 @@ export function TaskDrawer({ taskId, onClose, onChanged }: TaskDrawerProps) {
     }
   }
 
-  const handleCommentCreated = (comment: Comment) => {
+  const handleCommentCreated = () => {
     comments.reload()
     task.reload()
     onChanged()
-    void comment
   }
 
   return (
@@ -208,14 +207,16 @@ function TaskBody({ task, approving, actionError, onApprove }: TaskBodyProps) {
       </div>
 
       <p className="card__meta">
-        {task.due_date ? `Due ${formatDate(task.due_date)}` : 'No due date'} ·{' '}
-        {task.estimate_hours !== null ? `Estimate ${formatHours(task.estimate_hours)}` : 'No estimate'} ·{' '}
-        Logged {formatHours(task.logged_hours)}
+        {`${task.due_date ? `Due ${formatDate(task.due_date)}` : 'No due date'} · ${
+          task.estimate_hours !== null
+            ? `Estimate ${formatHours(task.estimate_hours)}`
+            : 'No estimate'
+        } · Logged ${formatHours(task.logged_hours)}`}
       </p>
 
       {task.assignees.length > 0 ? (
         <p className="card__meta">
-          Assigned to {task.assignees.map((assignee) => assignee.display_name).join(', ')}
+          {`Assigned to ${task.assignees.map((assignee) => assignee.display_name).join(', ')}`}
         </p>
       ) : (
         <p className="card__meta">Nobody is assigned yet.</p>

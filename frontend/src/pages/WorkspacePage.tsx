@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { toApiError } from '../api/client'
 import {
@@ -31,7 +31,7 @@ export function WorkspacePage() {
   const role = workspace.data?.role ?? 'member'
   const canManage = role === 'owner' || role === 'manager'
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!name.trim()) {
       setError('Give the project a name.')
@@ -103,7 +103,7 @@ export function WorkspacePage() {
                     <p className="card__meta">{project.description}</p>
                   ) : null}
                   <p className="card__meta" style={{ marginTop: 6 }}>
-                    {project.completed_task_count}/{project.task_count} tasks completed
+                    {`${project.completed_task_count}/${project.task_count} tasks completed`}
                   </p>
                   <div style={{ marginTop: 12 }}>
                     <p className="section-title">Milestones</p>

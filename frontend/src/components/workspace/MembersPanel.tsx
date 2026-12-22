@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { toApiError } from '../../api/client'
 import {
   inviteWorkspaceMember,
@@ -34,8 +34,9 @@ export function MembersPanel({ workspaceId, role }: MembersPanelProps) {
 
   const canManage = roleAtLeast(role, 'manager')
   const isOwner = role === 'owner'
+  const assignableRoles = ROLES.filter((option) => option !== 'owner' || isOwner)
 
-  const invite = async (event: React.FormEvent) => {
+  const invite = async (event: FormEvent) => {
     event.preventDefault()
     const trimmed = email.trim()
     if (!trimmed) {
@@ -123,7 +124,7 @@ export function MembersPanel({ workspaceId, role }: MembersPanelProps) {
                                 void changeRole(member.user_id, event.target.value as WorkspaceRole)
                               }
                             >
-                              {ROLES.filter((option) => option !== 'owner' || isOwner).map((option) => (
+                              {assignableRoles.map((option) => (
                                 <option key={option} value={option}>
                                   {option}
                                 </option>
@@ -177,7 +178,7 @@ export function MembersPanel({ workspaceId, role }: MembersPanelProps) {
                 value={inviteRole}
                 onChange={(event) => setInviteRole(event.target.value as WorkspaceRole)}
               >
-                {ROLES.filter((option) => option !== 'owner' || isOwner).map((option) => (
+                {assignableRoles.map((option) => (
                   <option key={option} value={option}>
                     {option}
                   </option>

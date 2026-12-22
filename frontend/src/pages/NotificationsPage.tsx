@@ -1,12 +1,12 @@
-import { listNotifications, markAllNotificationsRead, markNotificationRead } from '../api/notifications'
+import { useState } from 'react'
 import { toApiError } from '../api/client'
+import { listNotifications, markAllNotificationsRead, markNotificationRead } from '../api/notifications'
 import { Button } from '../components/ui/Button'
 import { EmptyState } from '../components/ui/EmptyState'
 import { ErrorState } from '../components/ui/ErrorState'
 import { Spinner } from '../components/ui/Spinner'
 import { useApi } from '../hooks/useApi'
 import { formatDateTime } from '../lib/format'
-import { useState } from 'react'
 
 export function NotificationsPage() {
   const notifications = useApi(() => listNotifications({ limit: 100 }), [])
@@ -38,7 +38,7 @@ export function NotificationsPage() {
         <div>
           <h1 className="page__title">Notifications</h1>
           {notifications.data ? (
-            <p className="page__subtitle">{notifications.data.unread_count} unread</p>
+            <p className="page__subtitle">{`${notifications.data.unread_count} unread`}</p>
           ) : null}
         </div>
         <Button variant="secondary" size="sm" onClick={() => void markAll()}>

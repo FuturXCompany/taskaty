@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type FormEvent } from 'react'
 import { createComment } from '../../api/comments'
 import { toApiError } from '../../api/client'
 import type { Comment } from '../../api/types'
@@ -18,7 +18,7 @@ export function CommentThread({ taskId, comments, onCreated }: CommentThreadProp
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     const trimmed = body.trim()
     if (!trimmed) {
@@ -56,7 +56,7 @@ export function CommentThread({ taskId, comments, onCreated }: CommentThreadProp
               <p className="comment__body">{comment.body}</p>
               {comment.mentions.length > 0 ? (
                 <p className="card__meta">
-                  Mentioned: {comment.mentions.map((mention) => mention.display_name).join(', ')}
+                  {`Mentioned: ${comment.mentions.map((mention) => mention.display_name).join(', ')}`}
                 </p>
               ) : null}
             </li>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toApiError, type ApiError } from '../api/client'
 import { getProject } from '../api/projects'
@@ -25,6 +25,8 @@ import { PRIORITY_LABELS, fromDateInputValue } from '../lib/format'
 type ProjectView = 'board' | 'list' | 'timeline'
 
 const PRIORITIES: TaskPriority[] = ['low', 'medium', 'high', 'critical']
+
+const EMPTY_PAGE = { items: [] as TaskCardData[], total: 0, limit: 0, offset: 0 }
 
 export function ProjectPage() {
   const params = useParams<{ projectId: string; taskId?: string }>()
@@ -69,7 +71,7 @@ export function ProjectPage() {
   const tasks = useApi(
     () =>
       view === 'board'
-        ? Promise.resolve({ items: [] as TaskCardData[], total: 0, limit: 0, offset: 0 })
+        ? Promise.resolve(EMPTY_PAGE)
         : listTasks(projectId, {
             view: view === 'timeline' ? 'timeline' : 'list',
             sort,
@@ -258,7 +260,7 @@ function NewTaskModal({ open, projectId, workspaceId, onClose, onCreated }: NewT
     [open, workspaceId],
   )
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!title.trim()) {
       setError('Give the task a title.')
