@@ -1,19 +1,14 @@
-"""Task CRUD, subtask nesting, dependency cycles, status transitions and serialisation."""
-
 from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from pathlib import Path
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from ..config import Settings
-from ..db import as_utc, utcnow
-from ..errors import ApiError, field_error, validation_error
+from ..errors import ApiError
 from ..models import (
     Comment,
     Milestone,
@@ -24,508 +19,512 @@ from ..models import (
     TaskAssignee,
     TaskAttachment,
     TaskDependency,
+    TaskPriority,
     TaskStatus,
     TaskStatusChange,
     TimeEntry,
     User,
+    Workspace,
     WorkspaceMember,
     WorkspaceRole,
 )
-from ..schemas.task import (
-    AttachmentBrief,
-    DependencyRef,
-    SubtaskSummary,
-    TaskCard,
-    TaskCreate,
-    TaskDetail,
-    TaskUpdate,
-)
-from ..schemas.user import UserBrief
+from ..models.base import as_utc, iso_utc, utcnow
 from . import notifications as notification_service
-from .numbers import round_half_up, to_decimal
+from .attachments import delete_attachment_files, serialize_attachment_summary
+from .events import publish
 
-PRIORITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
-STATUS_RANK = {"todo": 1, "in_progress": 2, "under_review": 3, "completed": 4}
+MAX_ESTIMATE_HOURS = Decimal("9999.99")
 
 
-def _dec(value: float | Decimal | None) -> Decimal | None:
+def field_error(field: str, message: str) -> ApiError:
+    return ApiError(
+        400,
+        "validation_error",
+        "Request validation failed",
+        [{"field": field, "message": message}],
+    )
+
+
+def validate_title(value: str | None) -> str:
+    title = (value or "").strip()
+    if not title:
+        raise field_error("title", "must not be empty")
+    if len(title) > 200:
+        raise field_error("title", "must be at most 200 characters")
+    return title
+
+
+def validate_estimate(value: float | None) -> Decimal | None:
     if value is None:
         return None
-    return round_half_up(to_decimal(value), 2)
+    estimate = Decimal(str(value))
+    if estimate < 0:
+        raise field_error("estimate_hours", "must be zero or greater")
+    if estimate > MAX_ESTIMATE_HOURS:
+        raise field_error("estimate_hours", "must be at most 9999.99")
+    return estimate.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def compute_is_overdue(due_date: datetime | None, status: str, now: datetime) -> bool:
-    if due_date is None or status == TaskStatus.COMPLETED.value:
-        return False
-    return as_utc(due_date) < now
-
-
-def validate_milestone(session: Session, project_id: uuid.UUID, milestone_id: uuid.UUID) -> Milestone:
+def validate_milestone(
+    session: Session, project_id: uuid.UUID, milestone_id: uuid.UUID | None
+) -> uuid.UUID | None:
+    if milestone_id is None:
+        return None
     milestone = session.get(Milestone, milestone_id)
     if milestone is None or milestone.project_id != project_id:
-        raise validation_error([field_error("milestone_id", "milestone does not belong to this project")])
-    return milestone
+        raise field_error("milestone_id", "milestone does not belong to this project")
+    return milestone.id
 
 
-def validate_assignees(session: Session, workspace_id: uuid.UUID, assignee_ids: list[uuid.UUID]) -> list[uuid.UUID]:
-    if not assignee_ids:
+def validate_assignees(
+    session: Session, workspace_id: uuid.UUID, assignee_ids: list[uuid.UUID]
+) -> list[uuid.UUID]:
+    unique_ids = list(dict.fromkeys(assignee_ids or []))
+    if not unique_ids:
         return []
-    unique = list(dict.fromkeys(assignee_ids))
     member_ids = set(
         session.scalars(
             select(WorkspaceMember.user_id).where(
                 WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id.in_(unique),
+                WorkspaceMember.user_id.in_(unique_ids),
             )
         ).all()
     )
-    if any(user_id not in member_ids for user_id in unique):
-        raise validation_error([field_error("assignee_ids", "all assignees must be members of the workspace")])
-    return unique
+    if any(user_id not in member_ids for user_id in unique_ids):
+        raise field_error("assignee_ids", "every assignee must be a member of this workspace")
+    return unique_ids
 
 
-def _validate_parent(session: Session, project_id: uuid.UUID, parent_task_id: uuid.UUID, task_id: uuid.UUID | None = None) -> Task:
-    if task_id is not None and parent_task_id == task_id:
-        raise validation_error([field_error("parent_task_id", "a task cannot be its own parent")])
-    parent = session.get(Task, parent_task_id)
-    if parent is None:
-        raise validation_error([field_error("parent_task_id", "parent task does not exist")])
-    if parent.project_id != project_id:
-        raise validation_error([field_error("parent_task_id", "parent task must belong to the same project")])
-    if parent.parent_task_id is not None:
-        raise validation_error([field_error("parent_task_id", "subtasks cannot have subtasks")])
-    return parent
+def compute_overdue(task: Task, now: datetime) -> bool:
+    if task.status == TaskStatus.COMPLETED:
+        return False
+    due = as_utc(task.due_date)
+    if due is None:
+        return False
+    return due < now
 
 
-def create_task(session: Session, project: Project, actor: User, payload: TaskCreate) -> Task:
+def assignee_ids_for(session: Session, task_id: uuid.UUID) -> list[uuid.UUID]:
+    return list(
+        session.scalars(select(TaskAssignee.user_id).where(TaskAssignee.task_id == task_id)).all()
+    )
+
+
+def workspace_manager_ids(session: Session, workspace_id: uuid.UUID) -> list[uuid.UUID]:
+    return list(
+        session.scalars(
+            select(WorkspaceMember.user_id).where(
+                WorkspaceMember.workspace_id == workspace_id,
+                WorkspaceMember.role.in_([WorkspaceRole.OWNER, WorkspaceRole.MANAGER]),
+            )
+        ).all()
+    )
+
+
+def dependency_closure(session: Session, start_id: uuid.UUID) -> set[uuid.UUID]:
+    """Every task reachable from start_id by following prerequisite links."""
+    seen: set[uuid.UUID] = set()
+    frontier = [start_id]
+    while frontier:
+        current = frontier.pop()
+        next_ids = session.scalars(
+            select(TaskDependency.depends_on_task_id).where(TaskDependency.task_id == current)
+        ).all()
+        for next_id in next_ids:
+            if next_id not in seen:
+                seen.add(next_id)
+                frontier.append(next_id)
+    return seen
+
+
+def create_task(
+    session: Session, project: Project, workspace: Workspace, actor: User, payload
+) -> Task:
     now = utcnow()
-    milestone_id = payload.milestone_id
+    title = validate_title(payload.title)
+    estimate = validate_estimate(payload.estimate_hours)
+    milestone_id = validate_milestone(session, project.id, payload.milestone_id)
+
+    parent: Task | None = None
     if payload.parent_task_id is not None:
-        parent = _validate_parent(session, project.id, payload.parent_task_id)
+        parent = session.get(Task, payload.parent_task_id)
+        if parent is None:
+            raise field_error("parent_task_id", "parent task does not exist")
+        if parent.project_id != project.id:
+            raise field_error(
+                "parent_task_id", "a subtask must belong to the same project as its parent"
+            )
+        if parent.parent_task_id is not None:
+            raise field_error("parent_task_id", "nesting is limited to one level")
         if milestone_id is None:
             milestone_id = parent.milestone_id
-    if milestone_id is not None:
-        validate_milestone(session, project.id, milestone_id)
-    assignees = validate_assignees(session, project.workspace_id, payload.assignee_ids)
+
+    assignee_ids = validate_assignees(session, workspace.id, payload.assignee_ids)
 
     task = Task(
         project_id=project.id,
         milestone_id=milestone_id,
-        parent_task_id=payload.parent_task_id,
-        title=payload.title,
+        parent_task_id=parent.id if parent is not None else None,
+        title=title,
         description=payload.description,
-        status=TaskStatus.TODO.value,
-        priority=payload.priority.value,
-        estimate_hours=_dec(payload.estimate_hours),
-        start_date=as_utc(payload.start_date),
-        due_date=as_utc(payload.due_date),
-        is_overdue=compute_is_overdue(payload.due_date, TaskStatus.TODO.value, now),
+        status=TaskStatus.TODO,
+        priority=payload.priority,
+        estimate_hours=estimate,
+        start_date=payload.start_date,
+        due_date=payload.due_date,
+        is_overdue=False,
         created_by=actor.id,
         created_at=now,
         updated_at=now,
     )
+    task.is_overdue = compute_overdue(task, now)
     session.add(task)
     session.flush()
-    for user_id in assignees:
+
+    for user_id in assignee_ids:
         session.add(TaskAssignee(task_id=task.id, user_id=user_id, assigned_at=now))
+    if assignee_ids:
+        notification_service.notify_users(
+            session,
+            assignee_ids,
+            type=NotificationType.TASK_ASSIGNED,
+            title=f"You were assigned to {task.title}",
+            body=f"{actor.display_name} assigned you to this task",
+            task_id=task.id,
+            project_id=project.id,
+            exclude=actor.id,
+        )
     session.commit()
+    publish(project.id, "task.created", {"task_id": str(task.id)})
     return task
 
 
-def update_task(session: Session, task: Task, payload: TaskUpdate) -> Task:
+def update_task(
+    session: Session, task: Task, project: Project, workspace: Workspace, actor: User, payload
+) -> Task:
+    data = payload.model_dump(exclude_unset=True)
     now = utcnow()
-    provided = payload.model_fields_set
-    project = session.get(Project, task.project_id)
 
-    if "title" in provided and payload.title is not None:
-        task.title = payload.title
-    if "description" in provided:
-        task.description = payload.description
-    if "priority" in provided and payload.priority is not None:
-        task.priority = payload.priority.value
-    if "estimate_hours" in provided:
-        task.estimate_hours = _dec(payload.estimate_hours)
-    if "start_date" in provided:
-        task.start_date = as_utc(payload.start_date)
-    if "due_date" in provided:
-        task.due_date = as_utc(payload.due_date)
-    if "milestone_id" in provided:
-        if payload.milestone_id is None:
-            task.milestone_id = None
-        else:
-            validate_milestone(session, task.project_id, payload.milestone_id)
-            task.milestone_id = payload.milestone_id
-    if "parent_task_id" in provided:
-        if payload.parent_task_id is None:
+    if "title" in data:
+        task.title = validate_title(data["title"])
+    if "description" in data:
+        task.description = data["description"]
+    if "priority" in data and data["priority"] is not None:
+        task.priority = data["priority"]
+    if "estimate_hours" in data:
+        task.estimate_hours = validate_estimate(data["estimate_hours"])
+    if "start_date" in data:
+        task.start_date = data["start_date"]
+    if "due_date" in data:
+        task.due_date = data["due_date"]
+    if "milestone_id" in data:
+        task.milestone_id = validate_milestone(session, task.project_id, data["milestone_id"])
+    if "parent_task_id" in data:
+        new_parent_id = data["parent_task_id"]
+        if new_parent_id is None:
             task.parent_task_id = None
         else:
-            _validate_parent(session, task.project_id, payload.parent_task_id, task_id=task.id)
-            has_subtasks = session.scalar(select(func.count(Task.id)).where(Task.parent_task_id == task.id)) or 0
-            if has_subtasks:
-                raise validation_error(
-                    [field_error("parent_task_id", "a task with subtasks cannot become a subtask")]
+            parent = session.get(Task, new_parent_id)
+            if parent is None:
+                raise field_error("parent_task_id", "parent task does not exist")
+            if parent.id == task.id:
+                raise field_error("parent_task_id", "a task cannot be its own parent")
+            if parent.project_id != task.project_id:
+                raise field_error(
+                    "parent_task_id", "a subtask must belong to the same project as its parent"
                 )
-            task.parent_task_id = payload.parent_task_id
-    if "assignee_ids" in provided and payload.assignee_ids is not None:
-        assignees = validate_assignees(session, project.workspace_id, payload.assignee_ids)
-        session.execute(delete(TaskAssignee).where(TaskAssignee.task_id == task.id))
-        for user_id in assignees:
-            session.add(TaskAssignee(task_id=task.id, user_id=user_id, assigned_at=now))
+            if parent.parent_task_id is not None:
+                raise field_error("parent_task_id", "nesting is limited to one level")
+            children = (
+                session.scalar(
+                    select(func.count()).select_from(Task).where(Task.parent_task_id == task.id)
+                )
+                or 0
+            )
+            if children:
+                raise field_error(
+                    "parent_task_id", "a task with subtasks cannot become a subtask"
+                )
+            task.parent_task_id = parent.id
 
-    task.is_overdue = compute_is_overdue(task.due_date, task.status, now)
+    if "assignee_ids" in data and data["assignee_ids"] is not None:
+        new_ids = validate_assignees(session, workspace.id, data["assignee_ids"])
+        current = set(assignee_ids_for(session, task.id))
+        added = [user_id for user_id in new_ids if user_id not in current]
+        for user_id in current:
+            if user_id not in set(new_ids):
+                session.execute(
+                    delete(TaskAssignee).where(
+                        TaskAssignee.task_id == task.id, TaskAssignee.user_id == user_id
+                    )
+                )
+        for user_id in added:
+            session.add(TaskAssignee(task_id=task.id, user_id=user_id, assigned_at=now))
+        if added:
+            notification_service.notify_users(
+                session,
+                added,
+                type=NotificationType.TASK_ASSIGNED,
+                title=f"You were assigned to {task.title}",
+                body=f"{actor.display_name} assigned you to this task",
+                task_id=task.id,
+                project_id=project.id,
+                exclude=actor.id,
+            )
+
+    task.is_overdue = compute_overdue(task, now)
     task.updated_at = now
     session.commit()
+    publish(project.id, "task.updated", {"task_id": str(task.id)})
     return task
 
 
-def delete_task(session: Session, task: Task, settings: Settings) -> None:
-    """Delete a task, its subtasks and the stored attachment files."""
-    task_ids = [task.id] + list(session.scalars(select(Task.id).where(Task.parent_task_id == task.id)).all())
+def delete_task(session: Session, task: Task, settings) -> None:
+    subtask_ids = list(
+        session.scalars(select(Task.id).where(Task.parent_task_id == task.id)).all()
+    )
+    task_ids = [task.id, *subtask_ids]
     storage_keys = list(
-        session.scalars(select(TaskAttachment.storage_key).where(TaskAttachment.task_id.in_(task_ids))).all()
+        session.scalars(
+            select(TaskAttachment.storage_key).where(TaskAttachment.task_id.in_(task_ids))
+        ).all()
     )
     session.delete(task)
     session.commit()
-    base = Path(settings.attachment_dir)
-    for key in storage_keys:
-        try:
-            (base / key).unlink(missing_ok=True)
-        except OSError:  # pragma: no cover - best effort cleanup
-            pass
-
-
-def _dependency_cycle_exists(session: Session, task_id: uuid.UUID, depends_on_task_id: uuid.UUID) -> bool:
-    """Breadth-first walk from the proposed prerequisite looking for ``task_id``."""
-    seen: set[uuid.UUID] = set()
-    queue: list[uuid.UUID] = [depends_on_task_id]
-    while queue:
-        current = queue.pop(0)
-        if current == task_id:
-            return True
-        if current in seen:
-            continue
-        seen.add(current)
-        queue.extend(
-            session.scalars(
-                select(TaskDependency.depends_on_task_id).where(TaskDependency.task_id == current)
-            ).all()
-        )
-    return False
+    delete_attachment_files(settings, storage_keys)
 
 
 def add_dependency(session: Session, task: Task, depends_on_task_id: uuid.UUID) -> Task:
     if depends_on_task_id == task.id:
-        raise validation_error([field_error("depends_on_task_id", "a task cannot depend on itself")])
-    prerequisite = session.get(Task, depends_on_task_id)
-    if prerequisite is None:
-        raise validation_error([field_error("depends_on_task_id", "prerequisite task does not exist")])
-    if prerequisite.project_id != task.project_id:
-        raise validation_error(
-            [field_error("depends_on_task_id", "both tasks must belong to the same project")]
-        )
-    if _dependency_cycle_exists(session, task.id, depends_on_task_id):
-        raise validation_error([field_error("depends_on_task_id", "this dependency would create a cycle")])
-    existing = session.get(TaskDependency, {"task_id": task.id, "depends_on_task_id": depends_on_task_id})
+        raise field_error("depends_on_task_id", "a task cannot depend on itself")
+    target = session.get(Task, depends_on_task_id)
+    if target is None:
+        raise field_error("depends_on_task_id", "task does not exist")
+    if target.project_id != task.project_id:
+        raise field_error("depends_on_task_id", "both tasks must belong to the same project")
+    if task.id in dependency_closure(session, target.id):
+        raise field_error("depends_on_task_id", "this dependency would create a cycle")
+    existing = session.get(
+        TaskDependency, {"task_id": task.id, "depends_on_task_id": depends_on_task_id}
+    )
     if existing is None:
-        session.add(TaskDependency(task_id=task.id, depends_on_task_id=depends_on_task_id, created_at=utcnow()))
+        session.add(
+            TaskDependency(
+                task_id=task.id,
+                depends_on_task_id=depends_on_task_id,
+                created_at=utcnow(),
+            )
+        )
         session.commit()
     return task
 
 
 def remove_dependency(session: Session, task: Task, depends_on_task_id: uuid.UUID) -> Task:
-    existing = session.get(TaskDependency, {"task_id": task.id, "depends_on_task_id": depends_on_task_id})
-    if existing is None:
-        raise ApiError(404, "not_found", "Dependency not found")
-    session.delete(existing)
+    session.execute(
+        delete(TaskDependency).where(
+            TaskDependency.task_id == task.id,
+            TaskDependency.depends_on_task_id == depends_on_task_id,
+        )
+    )
     session.commit()
     return task
-
-
-def _workspace_managers(session: Session, workspace_id: uuid.UUID) -> set[uuid.UUID]:
-    return set(
-        session.scalars(
-            select(WorkspaceMember.user_id).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.role.in_([WorkspaceRole.OWNER.value, WorkspaceRole.MANAGER.value]),
-            )
-        ).all()
-    )
-
-
-def _task_assignee_ids(session: Session, task_id: uuid.UUID) -> set[uuid.UUID]:
-    return set(session.scalars(select(TaskAssignee.user_id).where(TaskAssignee.task_id == task_id)).all())
 
 
 def apply_status_change(
     session: Session,
     task: Task,
+    project: Project,
+    workspace: Workspace,
     actor: User,
-    new_status: str,
-    note: str | None,
-    now: datetime,
-) -> None:
-    """Record a status transition, its audit row and its notifications."""
-    previous = task.status
-    task.status = new_status
+    new_status: TaskStatus,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> Task:
+    now = now or utcnow()
+    from_status = task.status
+    if from_status == new_status:
+        return task
+
     session.add(
         TaskStatusChange(
             task_id=task.id,
-            from_status=previous,
+            from_status=from_status,
             to_status=new_status,
             changed_by=actor.id,
             changed_at=now,
             note=note,
         )
     )
-    if new_status == TaskStatus.COMPLETED.value:
+    task.status = new_status
+    if new_status == TaskStatus.COMPLETED:
         task.completed_at = now
         task.completed_by = actor.id
-    elif previous == TaskStatus.COMPLETED.value:
+    elif from_status == TaskStatus.COMPLETED:
         task.completed_at = None
         task.completed_by = None
-    task.is_overdue = compute_is_overdue(task.due_date, new_status, now)
+    task.is_overdue = compute_overdue(task, now)
     task.updated_at = now
 
-    if new_status == TaskStatus.UNDER_REVIEW.value:
-        project = session.get(Project, task.project_id)
-        recipients = (_task_assignee_ids(session, task.id) | _workspace_managers(session, project.workspace_id)) - {
-            actor.id
-        }
-        for user_id in sorted(recipients, key=str):
-            notification_service.create_notification(
-                session,
-                user_id=user_id,
-                type=NotificationType.REVIEW_REQUESTED.value,
-                title=f"Review requested: {task.title}",
-                body=f"{actor.display_name} moved the task to Under Review",
-                task_id=task.id,
-                project_id=task.project_id,
-                created_at=now,
-            )
-
-
-def change_status(session: Session, task: Task, actor: User, new_status: str, note: str | None) -> Task:
-    now = utcnow()
-    apply_status_change(session, task, actor, new_status, note, now)
-    session.commit()
-    return task
-
-
-def approve_task(session: Session, task: Task, reviewer: User, note: str | None) -> Task:
-    if task.status != TaskStatus.UNDER_REVIEW.value:
-        raise ApiError(409, "conflict", "Only tasks under review can be approved")
-    now = utcnow()
-    session.add(
-        TaskApproval(
-            task_id=task.id,
-            reviewer_id=reviewer.id,
-            from_status=task.status,
-            to_status=TaskStatus.COMPLETED.value,
-            created_at=now,
-        )
-    )
-    apply_status_change(session, task, reviewer, TaskStatus.COMPLETED.value, note or "Approved", now)
-    recipients = (_task_assignee_ids(session, task.id) | {task.created_by}) - {reviewer.id}
-    for user_id in sorted(recipients, key=str):
-        notification_service.create_notification(
+    if new_status == TaskStatus.UNDER_REVIEW:
+        recipients = set(assignee_ids_for(session, task.id))
+        recipients.update(workspace_manager_ids(session, workspace.id))
+        notification_service.notify_users(
             session,
-            user_id=user_id,
-            type=NotificationType.APPROVAL_RECORDED.value,
-            title=f"Approved: {task.title}",
-            body=f"{reviewer.display_name} approved the task",
+            recipients,
+            type=NotificationType.REVIEW_REQUESTED,
+            title=f"Review requested: {task.title}",
+            body=f"{actor.display_name} moved the task to Under Review",
             task_id=task.id,
-            project_id=task.project_id,
-            created_at=now,
+            project_id=project.id,
+            exclude=actor.id,
         )
-    session.commit()
     return task
 
 
-def _assignees_for_tasks(session: Session, task_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[UserBrief]]:
-    result: dict[uuid.UUID, list[UserBrief]] = defaultdict(list)
+def change_status(
+    session: Session,
+    task: Task,
+    project: Project,
+    workspace: Workspace,
+    actor: User,
+    new_status: TaskStatus,
+    note: str | None = None,
+) -> Task:
+    apply_status_change(session, task, project, workspace, actor, new_status, note)
+    session.commit()
+    publish(project.id, "task.status_changed", {"task_id": str(task.id)})
+    return task
+
+
+def assignees_for_tasks(session: Session, task_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[dict]]:
+    grouped: dict[uuid.UUID, list[dict]] = defaultdict(list)
     if not task_ids:
-        return result
+        return grouped
     rows = session.execute(
         select(TaskAssignee.task_id, User.id, User.display_name)
         .join(User, User.id == TaskAssignee.user_id)
         .where(TaskAssignee.task_id.in_(task_ids))
-        .order_by(User.display_name.asc())
+        .order_by(User.display_name.asc(), User.id.asc())
     ).all()
     for task_id, user_id, display_name in rows:
-        result[task_id].append(UserBrief(id=user_id, display_name=display_name))
-    return result
+        grouped[task_id].append({"id": str(user_id), "display_name": display_name})
+    return grouped
 
 
-def _attachment_brief(attachment: TaskAttachment) -> AttachmentBrief:
-    return AttachmentBrief(
-        id=attachment.id,
-        filename=attachment.filename,
-        content_type=attachment.content_type,
-        size_bytes=attachment.size_bytes,
-        created_at=as_utc(attachment.created_at),
-    )
+def subtask_summary(task: Task, assignees: list[dict]) -> dict:
+    return {
+        "id": str(task.id),
+        "title": task.title,
+        "status": task.status,
+        "priority": task.priority,
+        "due_date": iso_utc(task.due_date),
+        "is_overdue": task.is_overdue,
+        "assignees": assignees,
+    }
 
 
-def _subtask_summary(task: Task, assignees: list[UserBrief]) -> SubtaskSummary:
-    return SubtaskSummary(
-        id=task.id,
-        title=task.title,
-        status=task.status,
-        priority=task.priority,
-        due_date=as_utc(task.due_date),
-        is_overdue=task.is_overdue,
-        assignees=assignees,
-    )
-
-
-def build_task_cards(session: Session, tasks: list[Task]) -> list[TaskCard]:
-    """Build the shared ``TaskCard`` projection for a list of tasks."""
-    if not tasks:
-        return []
-    task_ids = [task.id for task in tasks]
-    assignees = _assignees_for_tasks(session, task_ids)
+def serialize_task_detail(session: Session, task: Task) -> dict:
+    assignees = assignees_for_tasks(session, [task.id]).get(task.id, [])
 
     subtasks = list(
-        session.scalars(select(Task).where(Task.parent_task_id.in_(task_ids)).order_by(Task.created_at.asc())).all()
+        session.scalars(
+            select(Task).where(Task.parent_task_id == task.id).order_by(Task.created_at.asc())
+        ).all()
     )
-    subtask_assignees = _assignees_for_tasks(session, [sub.id for sub in subtasks])
-    subtasks_by_parent: dict[uuid.UUID, list[SubtaskSummary]] = defaultdict(list)
-    for sub in subtasks:
-        subtasks_by_parent[sub.parent_task_id].append(_subtask_summary(sub, subtask_assignees.get(sub.id, [])))
+    subtask_assignees = assignees_for_tasks(session, [subtask.id for subtask in subtasks])
 
+    prerequisites = list(
+        session.scalars(
+            select(Task)
+            .join(TaskDependency, TaskDependency.depends_on_task_id == Task.id)
+            .where(TaskDependency.task_id == task.id)
+            .order_by(Task.created_at.asc())
+        ).all()
+    )
+    dependents = list(
+        session.scalars(
+            select(Task)
+            .join(TaskDependency, TaskDependency.task_id == Task.id)
+            .where(TaskDependency.depends_on_task_id == task.id)
+            .order_by(Task.created_at.asc())
+        ).all()
+    )
     attachments = list(
         session.scalars(
-            select(TaskAttachment).where(TaskAttachment.task_id.in_(task_ids)).order_by(TaskAttachment.created_at.asc())
+            select(TaskAttachment)
+            .where(TaskAttachment.task_id == task.id)
+            .order_by(TaskAttachment.created_at.asc())
         ).all()
     )
-    attachments_by_task: dict[uuid.UUID, list[AttachmentBrief]] = defaultdict(list)
-    for attachment in attachments:
-        attachments_by_task[attachment.task_id].append(_attachment_brief(attachment))
-
-    logged_rows = session.execute(
-        select(TimeEntry.task_id, func.coalesce(func.sum(TimeEntry.hours), 0))
-        .where(TimeEntry.task_id.in_(task_ids))
-        .group_by(TimeEntry.task_id)
-    ).all()
-    logged_by_task = {task_id: round_half_up(to_decimal(hours), 2) for task_id, hours in logged_rows}
-
-    comment_rows = session.execute(
-        select(Comment.task_id, func.count(Comment.id)).where(Comment.task_id.in_(task_ids)).group_by(Comment.task_id)
-    ).all()
-    comments_by_task = {task_id: count for task_id, count in comment_rows}
-
-    blocker_ids = set(
-        session.scalars(
-            select(Comment.task_id).where(Comment.task_id.in_(task_ids), Comment.is_blocker.is_(True))
-        ).all()
+    comment_count = (
+        session.scalar(select(func.count()).select_from(Comment).where(Comment.task_id == task.id))
+        or 0
     )
-
-    milestone_ids = {task.milestone_id for task in tasks if task.milestone_id is not None}
-    milestone_titles: dict[uuid.UUID, str] = {}
-    if milestone_ids:
-        milestone_titles = dict(
-            session.execute(select(Milestone.id, Milestone.title).where(Milestone.id.in_(milestone_ids))).all()
-        )
-
-    cards: list[TaskCard] = []
-    for task in tasks:
-        task_subtasks = subtasks_by_parent.get(task.id, [])
-        task_attachments = attachments_by_task.get(task.id, [])
-        start_date = as_utc(task.start_date)
-        if start_date is None:
-            created = as_utc(task.created_at)
-            start_date = created.replace(hour=0, minute=0, second=0, microsecond=0)
-        cards.append(
-            TaskCard(
-                id=task.id,
-                project_id=task.project_id,
-                title=task.title,
-                status=task.status,
-                priority=task.priority,
-                start_date=start_date,
-                due_date=as_utc(task.due_date),
-                is_overdue=task.is_overdue,
-                assignees=assignees.get(task.id, []),
-                milestone_id=task.milestone_id,
-                milestone_title=milestone_titles.get(task.milestone_id) if task.milestone_id else None,
-                estimate_hours=float(task.estimate_hours) if task.estimate_hours is not None else None,
-                logged_hours=float(logged_by_task.get(task.id, Decimal("0"))),
-                subtask_count=len(task_subtasks),
-                completed_subtask_count=sum(1 for sub in task_subtasks if sub.status == TaskStatus.COMPLETED.value),
-                subtasks=task_subtasks,
-                attachment_count=len(task_attachments),
-                attachments=task_attachments,
-                comment_count=comments_by_task.get(task.id, 0),
-                has_blocker=task.id in blocker_ids,
-            )
-        )
-    return cards
-
-
-def serialize_task_detail(session: Session, task: Task) -> TaskDetail:
-    assignees = _assignees_for_tasks(session, [task.id]).get(task.id, [])
-    subtasks = list(
-        session.scalars(select(Task).where(Task.parent_task_id == task.id).order_by(Task.created_at.asc())).all()
-    )
-    subtask_assignees = _assignees_for_tasks(session, [sub.id for sub in subtasks])
-    prerequisites = session.execute(
-        select(Task.id, Task.title, Task.status, Task.priority)
-        .join(TaskDependency, TaskDependency.depends_on_task_id == Task.id)
-        .where(TaskDependency.task_id == task.id)
-        .order_by(Task.created_at.asc())
-    ).all()
-    dependents = session.execute(
-        select(Task.id, Task.title, Task.status, Task.priority)
-        .join(TaskDependency, TaskDependency.task_id == Task.id)
-        .where(TaskDependency.depends_on_task_id == task.id)
-        .order_by(Task.created_at.asc())
-    ).all()
-    attachments = list(
-        session.scalars(
-            select(TaskAttachment).where(TaskAttachment.task_id == task.id).order_by(TaskAttachment.created_at.asc())
-        ).all()
-    )
-    logged = session.scalar(select(func.coalesce(func.sum(TimeEntry.hours), 0)).where(TimeEntry.task_id == task.id))
-    comment_count = session.scalar(select(func.count(Comment.id)).where(Comment.task_id == task.id)) or 0
     blocker_count = (
         session.scalar(
-            select(func.count(Comment.id)).where(Comment.task_id == task.id, Comment.is_blocker.is_(True))
+            select(func.count())
+            .select_from(Comment)
+            .where(Comment.task_id == task.id, Comment.is_blocker.is_(True))
+        )
+        or 0
+    )
+    logged = (
+        session.scalar(
+            select(func.coalesce(func.sum(TimeEntry.hours), 0)).where(
+                TimeEntry.task_id == task.id
+            )
         )
         or 0
     )
     milestone_title = None
     if task.milestone_id is not None:
-        milestone_title = session.scalar(select(Milestone.title).where(Milestone.id == task.milestone_id))
+        milestone = session.get(Milestone, task.milestone_id)
+        milestone_title = milestone.title if milestone is not None else None
 
-    return TaskDetail(
-        id=task.id,
-        project_id=task.project_id,
-        milestone_id=task.milestone_id,
-        milestone_title=milestone_title,
-        parent_task_id=task.parent_task_id,
-        title=task.title,
-        description=task.description,
-        status=task.status,
-        priority=task.priority,
-        estimate_hours=float(task.estimate_hours) if task.estimate_hours is not None else None,
-        logged_hours=float(round_half_up(to_decimal(logged), 2)),
-        start_date=as_utc(task.start_date),
-        due_date=as_utc(task.due_date),
-        completed_at=as_utc(task.completed_at),
-        completed_by=task.completed_by,
-        is_overdue=task.is_overdue,
-        has_blocker=blocker_count > 0,
-        assignees=assignees,
-        subtasks=[_subtask_summary(sub, subtask_assignees.get(sub.id, [])) for sub in subtasks],
-        prerequisites=[
-            DependencyRef(id=row.id, title=row.title, status=row.status, priority=row.priority) for row in prerequisites
+    return {
+        "id": str(task.id),
+        "project_id": str(task.project_id),
+        "milestone_id": str(task.milestone_id) if task.milestone_id else None,
+        "milestone_title": milestone_title,
+        "parent_task_id": str(task.parent_task_id) if task.parent_task_id else None,
+        "title": task.title,
+        "description": task.description,
+        "status": task.status,
+        "priority": task.priority,
+        "estimate_hours": float(task.estimate_hours) if task.estimate_hours is not None else None,
+        "logged_hours": float(logged),
+        "start_date": iso_utc(task.start_date),
+        "due_date": iso_utc(task.due_date),
+        "completed_at": iso_utc(task.completed_at),
+        "completed_by": str(task.completed_by) if task.completed_by else None,
+        "is_overdue": task.is_overdue,
+        "has_blocker": blocker_count > 0,
+        "assignees": assignees,
+        "subtasks": [
+            subtask_summary(subtask, subtask_assignees.get(subtask.id, []))
+            for subtask in subtasks
         ],
-        dependents=[
-            DependencyRef(id=row.id, title=row.title, status=row.status, priority=row.priority) for row in dependents
+        "prerequisites": [
+            {
+                "id": str(item.id),
+                "title": item.title,
+                "status": item.status,
+                "priority": item.priority,
+            }
+            for item in prerequisites
         ],
-        attachments=[_attachment_brief(attachment) for attachment in attachments],
-        comment_count=comment_count,
-        created_by=task.created_by,
-        created_at=as_utc(task.created_at),
-        updated_at=as_utc(task.updated_at),
-    )
+        "dependents": [
+            {
+                "id": str(item.id),
+                "title": item.title,
+                "status": item.status,
+                "priority": item.priority,
+            }
+            for item in dependents
+        ],
+        "attachments": [serialize_attachment_summary(item) for item in attachments],
+        "comment_count": comment_count,
+        "created_by": str(task.created_by),
+        "created_at": iso_utc(task.created_at),
+        "updated_at": iso_utc(task.updated_at),
+    }
