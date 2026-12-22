@@ -274,6 +274,7 @@ describe('project board', () => {
       activeTask: document.querySelector('.board')?.getAttribute('data-active-task') ?? null,
       columns,
       calls: calls.map((call) => `${call.method} ${call.url}`),
+      getter: (globalThis as any).__dragDiagnostic ?? null,
     }).toEqual('DIAGNOSTIC')
   })
 })
