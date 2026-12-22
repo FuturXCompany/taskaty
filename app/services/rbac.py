@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..errors import ApiError
@@ -37,6 +37,27 @@ def find_membership(session: Session, workspace_id: uuid.UUID, user_id: uuid.UUI
             WorkspaceMember.workspace_id == workspace_id,
             WorkspaceMember.user_id == user_id,
         )
+    )
+
+
+def workspace_manager_ids(session: Session, workspace_id: uuid.UUID) -> list[uuid.UUID]:
+    """Every member whose *effective* workspace role is owner or manager.
+
+    A global `project_manager` whose stored membership role is `member` is treated as a
+    workspace manager (docs/architecture.md 4), so they are included here as well.
+    """
+    return list(
+        session.scalars(
+            select(WorkspaceMember.user_id)
+            .join(User, User.id == WorkspaceMember.user_id)
+            .where(
+                WorkspaceMember.workspace_id == workspace_id,
+                or_(
+                    WorkspaceMember.role.in_([WorkspaceRole.OWNER, WorkspaceRole.MANAGER]),
+                    User.role == GlobalRole.PROJECT_MANAGER,
+                ),
+            )
+        ).all()
     )
 
 

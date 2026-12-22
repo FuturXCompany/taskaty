@@ -10,17 +10,10 @@ from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..db import create_engine_from_settings, create_session_factory
-from ..models import (
-    NotificationType,
-    Project,
-    Task,
-    TaskAssignee,
-    TaskStatus,
-    WorkspaceMember,
-    WorkspaceRole,
-)
+from ..models import NotificationType, Project, Task, TaskAssignee, TaskStatus
 from ..models.base import as_utc, iso_utc, utcnow
 from ..services.notifications import insert_deduplicated
+from ..services.rbac import workspace_manager_ids
 
 
 @dataclass
@@ -39,17 +32,6 @@ class AlertRunResult:
             "skipped_duplicates": self.skipped_duplicates,
             "ran_at": iso_utc(self.ran_at),
         }
-
-
-def _manager_ids(session: Session, workspace_id) -> list:
-    return list(
-        session.scalars(
-            select(WorkspaceMember.user_id).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.role.in_([WorkspaceRole.OWNER, WorkspaceRole.MANAGER]),
-            )
-        ).all()
-    )
 
 
 def run_deadline_alerts(
@@ -115,7 +97,7 @@ def run_deadline_alerts(
             project = session.get(Project, task.project_id)
             if project is None:
                 continue
-            for user_id in _manager_ids(session, project.workspace_id):
+            for user_id in workspace_manager_ids(session, project.workspace_id):
                 inserted = insert_deduplicated(
                     session,
                     {
