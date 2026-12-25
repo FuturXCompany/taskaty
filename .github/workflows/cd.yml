@@ -16,11 +16,23 @@ permissions:
 jobs:
   deliver:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write         # create the GitHub Release
+      packages: write         # push to GHCR
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0      # full history so the release notes can be generated
+
+      - name: Resolve the version tag and the image name
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Publishing $IMAGE:$TAG and $IMAGE:latest"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -54,9 +66,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
+        shell: bash
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          set -euo pipefail
+          IMAGE="${{ steps.meta.outputs.image }}"
+          TAG="${{ steps.meta.outputs.tag }}"
           docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
           docker push "$IMAGE:$TAG"
           docker push "$IMAGE:latest"
@@ -65,8 +79,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+          IMAGE="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
           docker run -d --name app -p 8000:8000 "$IMAGE"
 
           if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$IMAGE")" != "yes" ]; then
@@ -106,8 +119,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+          TAG="${{ steps.meta.outputs.tag }}"
+          IMAGE="${{ steps.meta.outputs.image }}:$TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "A release for $TAG already exists; leaving it unchanged."
           else
