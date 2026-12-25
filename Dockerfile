@@ -7,10 +7,7 @@
 FROM node:20-alpine AS frontend
 WORKDIR /build
 COPY frontend/package*.json ./
-# --force: the committed lockfile lists the platform-specific esbuild and rollup
-# binaries without the "optional" flag, so npm would otherwise refuse to install
-# them on this platform.
-RUN npm ci --no-audit --no-fund --force
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build            # -> /build/dist
 
