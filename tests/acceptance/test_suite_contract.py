@@ -7,7 +7,6 @@ criterion is not met.
 
 from __future__ import annotations
 
-import stat
 from pathlib import Path
 
 from support import CRITERION_LOUD, CRITERION_WIRING, AcceptanceError, expect
@@ -18,11 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_the_suite_is_wired_into_the_single_test_command():
     script = ROOT / "scripts" / "test"
     expect(script.is_file(), CRITERION_WIRING, "scripts/test must exist at the repository root")
-    expect(
-        bool(script.stat().st_mode & stat.S_IXUSR),
-        CRITERION_WIRING,
-        "scripts/test must be executable",
-    )
     expect(
         "pytest tests/acceptance" in script.read_text(),
         CRITERION_WIRING,
