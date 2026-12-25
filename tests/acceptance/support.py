@@ -122,10 +122,10 @@ async def onboard_team(client, make_user, *, criterion: str) -> Team:
     creates the workspace and becomes its owner, invites one plain member and one
     workspace manager, then creates a project with a target deadline and a milestone.
     """
-    admin = await make_user("admin@taskaty.test", "Avery Admin", role="admin")
-    owner = await make_user("morgan@taskaty.test", "Morgan Manager")
-    member = await make_user("ada@taskaty.test", "Ada Lovelace")
-    manager = await make_user("grace@taskaty.test", "Grace Hopper")
+    admin = await make_user("admin@example.com", "Avery Admin", role="admin")
+    owner = await make_user("morgan@example.com", "Morgan Manager")
+    member = await make_user("ada@example.com", "Ada Lovelace")
+    manager = await make_user("grace@example.com", "Grace Hopper")
 
     promoted = await api(
         client,

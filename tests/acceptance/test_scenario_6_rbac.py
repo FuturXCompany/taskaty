@@ -12,7 +12,7 @@ from support import CRITERION_6, api, create_task, expect, iso
 
 
 async def test_a_plain_member_is_denied_manager_actions(client, team, make_user):
-    newcomer = await make_user("nina@taskaty.test", "Nina New")
+    newcomer = await make_user("nina@example.com", "Nina New")
     task = await create_task(
         client,
         team.project_id,
@@ -151,7 +151,7 @@ async def test_a_plain_member_is_denied_manager_actions(client, team, make_user)
 
 
 async def test_a_non_member_gets_403_on_every_workspace_resource(client, team, make_user):
-    outsider = await make_user("otto@taskaty.test", "Otto Outsider")
+    outsider = await make_user("otto@example.com", "Otto Outsider")
     task = await create_task(
         client,
         team.project_id,
@@ -223,7 +223,7 @@ async def test_a_non_member_gets_403_on_every_workspace_resource(client, team, m
 
 
 async def test_workspaces_are_isolated_from_each_other(client, team, make_user):
-    outsider = await make_user("otto@taskaty.test", "Otto Outsider")
+    outsider = await make_user("otto@example.com", "Otto Outsider")
     other_workspace = await api(
         client,
         "POST",

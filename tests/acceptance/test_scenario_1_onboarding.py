@@ -53,9 +53,9 @@ async def test_onboarding_creates_a_team_a_workspace_a_project_and_a_milestone(
     expect(
         roles
         == {
-            "morgan@taskaty.test": "owner",
-            "ada@taskaty.test": "member",
-            "grace@taskaty.test": "manager",
+            "morgan@example.com": "owner",
+            "ada@example.com": "member",
+            "grace@example.com": "manager",
         },
         CRITERION_1,
         f"the members panel should list every member with its stored role, got {roles}",
