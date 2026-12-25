@@ -27,6 +27,18 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: |
+          if ! npm ci --no-audit --no-fund; then
+            echo "--- npm ci failed ---" >&2
+            node --version
+            npm --version
+            ls -l package-lock.json
+            node -e "JSON.parse(require('fs').readFileSync('package-lock.json','utf8')); console.log('package-lock.json parses as JSON')"
+            exit 1
+          fi
+
       - name: Tests
         run: |
           if [ ! -f scripts/test ]; then
