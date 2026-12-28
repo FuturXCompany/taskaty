@@ -2,10 +2,11 @@
 
 Drives a **running** Taskaty server — the process the container image ships — through
 every use case of the product over real HTTP. Unlike `tests/acceptance/`, which calls the
-FastAPI app in-process on an in-memory database, this suite never imports the
-application: it exercises the container entrypoint, the migrations against the `/data`
-volume, the environment configuration, the real HTTP server, the attachment store and
-the compiled frontend bundle.
+FastAPI app in-process on an in-memory database, this suite never calls the application
+in-process: every request goes through `httpx` to the deployed service, so it exercises
+the container entrypoint, the migrations against the `/data` volume, the environment
+configuration, the real HTTP server, the attachment store and the compiled frontend
+bundle.
 
 ## Running
 
@@ -38,6 +39,38 @@ endpoint that grants the global admin role, so the sweep can only be driven over
 with the credentials of an administrator that already exists. When
 `TASKATY_ADMIN_EMAIL` and `TASKATY_ADMIN_PASSWORD` are unset, that one check is skipped
 with a message saying so; every other use case still runs.
+
+The image creates that administrator at startup when `TASKATY_BOOTSTRAP_ADMIN_EMAIL` and
+`TASKATY_BOOTSTRAP_ADMIN_PASSWORD` are set, so a container started for a smoke run can
+provide the account the sweep check needs:
+
+```bash
+docker run -d --name taskaty \
+  -e TASKATY_BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+  -e TASKATY_BOOTSTRAP_ADMIN_PASSWORD=admin-password-123 \
+  -p 8000:8000 taskaty:local
+
+TASKATY_ADMIN_EMAIL=admin@example.com \
+TASKATY_ADMIN_PASSWORD=admin-password-123 \
+bash scripts/smoke
+```
+
+## Running against a live server
+
+Two things behave differently from the in-process acceptance suite, and the checks are
+written for the live behaviour:
+
+- **The server sweeps on its own timer.** The image runs the deadline-alert sweep every
+  `ALERT_INTERVAL_SECONDS` (900 by default), so a reminder or an overdue notification the
+  sweep check expects can already exist when its own sweep runs; the sweep then reports
+  it as a skipped duplicate. The check therefore asserts on what each recipient ends up
+  with — exactly one reminder for the task due soon, exactly one overdue notification per
+  overdue task — and on the sweep accounting for all six notifications, rather than on
+  the counters of the first run alone.
+- **Dates come from the runner's clock.** Every start date, due date and reminder window
+  in the journey is computed from the clock of the machine running the suite, and the
+  server compares them with its own. Run the suite against the container started on the
+  same machine, or against a server whose clock agrees with the runner's.
 
 ## Use cases
 
