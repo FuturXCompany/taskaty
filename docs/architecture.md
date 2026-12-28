@@ -28,8 +28,9 @@ testing strategy and how the product is built and shipped.
 | Backend tests | **pytest** + **httpx `ASGITransport`** | Tests call the real FastAPI app in-process — no server, no network, no ports. |
 | Frontend tests | **Vitest** + **@testing-library/react** + **jsdom** | Fast, no browser download, and the standard way to test React components. |
 | Acceptance tests | **pytest** driving the real HTTP API through `httpx` | Issue #12's scenarios run against the full application stack (routers → services → database) with a fresh SQLite database. |
+| Container smoke tests | **pytest** driving a running container over real HTTP | The suite in `tests/container/` talks to a started Taskaty server through `httpx` — no in-process shortcut — so the shipped image, its entrypoint, its migrations and its compiled frontend bundle are what is checked. |
 | Container | **Docker**, multi-stage build, single image | The product ships as one deployable service: the API and the compiled frontend bundle in one container on port `8000`. |
-| CI/CD | **GitHub Actions** (`ci.yml`, `cd.yml`) | Already the repository's pipeline; `cd.yml` publishes the image to GHCR and creates the release when a version tag is pushed. |
+| CI/CD | **GitHub Actions** (`ci.yml`, `cd.yml`) | Already the repository's pipeline; `ci.yml` runs the tests and the container smoke suite against the image it builds, and `cd.yml` publishes the image to GHCR (falling back to a release asset), verifies the delivered image and creates the release when a version tag is pushed. |
 
 ### Why a single service
 
@@ -93,7 +94,7 @@ several API replicas. The schema is written once with SQLAlchemy's portable type
 
 | Module | Responsibility |
 | --- | --- |
-| `app/main.py` | `create_app(settings=None)` factory: settings, CORS, routers, exception handlers, SPA static mount, lifespan (migrations + alert scheduler). |
+| `app/main.py` | `create_app(settings=None)` factory: settings, CORS, routers, exception handlers, SPA static mount, lifespan (migrations, bootstrap administrator, alert scheduler). |
 | `app/config.py` | `Settings` (pydantic-settings) read from environment variables. |
 | `app/db.py` | Engine, `SessionLocal`, `get_db` dependency, `Base`. |
 | `app/security.py` | Argon2 hash/verify, JWT encode/decode, `current_user` dependency. |
@@ -109,6 +110,7 @@ several API replicas. The schema is written once with SQLAlchemy's portable type
 | `app/services/analytics.py` | Workload, velocity and milestone-progress computations (§7). |
 | `app/services/reports.py` | Status report assembly and CSV serialisation. |
 | `app/services/attachments.py` | Multipart upload, size limits, metadata persistence, download, file cleanup on delete. |
+| `app/services/bootstrap.py` | Creates the first global `admin` account from the environment at startup (§11.2). |
 | `app/jobs/deadline_alerts.py` | The reminder/overdue sweep and its CLI entry point. |
 | `app/jobs/scheduler.py` | Background asyncio loop that calls the sweep every `ALERT_INTERVAL_SECONDS`. |
 
@@ -583,8 +585,9 @@ alongside `over_capacity: true`.
 | --- | --- | --- | --- | --- |
 | `GET` | `/healthz` | none | `{"status":"ok","database":"ok","version":"1.0.0"}` | `200` healthy, `503` when the database is unreachable |
 
-`/healthz` is the path used by the container `HEALTHCHECK` and by the CI container check.
-It runs `SELECT 1` against the database and returns `503` with
+`/healthz` is the path used by the container `HEALTHCHECK`, by the CI and CD container
+checks, and it is the first request the container smoke suite makes (§11.4). It runs
+`SELECT 1` against the database and returns `503` with
 `{"status":"degraded","database":"error"}` if that fails.
 
 ### 5.2 Authentication and users — issue #4
@@ -615,6 +618,15 @@ It runs `SELECT 1` against the database and returns `503` with
 
 `password_hash` is never serialised. `POST /api/auth/register` returns a token as well as
 the user so that a new account is signed in immediately.
+
+**The first administrator.** `POST /api/auth/register` always creates a `member`, and no
+endpoint grants the global `admin` role to a caller who is not already an admin. A fresh
+deployment therefore gets its first administrator from the environment at startup:
+`TASKATY_BOOTSTRAP_ADMIN_EMAIL` and `TASKATY_BOOTSTRAP_ADMIN_PASSWORD` (§11.2) create that
+account with the global role `admin` through the same registration path as
+`POST /api/auth/register` — Argon2 hashing, email normalisation and the same validation
+rules. The bootstrap is idempotent: an account with that email is left untouched, so
+restarting the container is safe. The password is never logged and never returned.
 
 **`weekly_capacity_hours` validation.** Both `PATCH /api/users/me` and
 `PATCH /api/users/{id}` accept `weekly_capacity_hours` and reject a value `<= 0` or `> 168`
@@ -1579,7 +1591,7 @@ taskaty/
 │   ├── services/                 # business logic
 │   │   ├── rbac.py, tasks.py, board.py, comments.py, mentions.py,
 │   │   ├── time_tracking.py, notifications.py, analytics.py, reports.py,
-│   │   ├── attachments.py, events.py
+│   │   ├── attachments.py, bootstrap.py, events.py
 │   └── jobs/
 │       ├── deadline_alerts.py    # sweep + CLI
 │       └── scheduler.py          # asyncio loop
@@ -1605,6 +1617,7 @@ taskaty/
 │   ├── conftest.py               # app + database fixtures, auth helpers
 │   ├── backend/                  # pytest: unit + API tests, one file per issue
 │   │   ├── test_auth_rbac.py
+│   │   ├── test_bootstrap_admin.py
 │   │   ├── test_workspaces.py
 │   │   ├── test_tasks.py
 │   │   ├── test_workflow_board.py
@@ -1612,19 +1625,36 @@ taskaty/
 │   │   ├── test_time_tracking.py
 │   │   ├── test_deadline_alerts.py
 │   │   ├── test_analytics.py
-│   │   └── test_reports_csv.py
+│   │   ├── test_reports_csv.py
+│   │   └── test_health_and_migrations.py
 │   ├── frontend/                 # vitest + @testing-library/react
 │   │   ├── setup.ts
+│   │   ├── helpers.ts
 │   │   ├── auth.test.tsx
 │   │   ├── workspaces.test.tsx
 │   │   ├── board.test.tsx
-│   │   └── analytics.test.tsx
-│   └── acceptance/               # issue #12 end-to-end API scenarios
+│   │   ├── analytics.test.tsx
+│   │   └── lockfile.test.ts
+│   ├── acceptance/               # issue #12 end-to-end API scenarios
+│   │   ├── conftest.py
+│   │   ├── support.py
+│   │   ├── test_scenario_1_onboarding.py
+│   │   ├── test_scenario_2_task_lifecycle.py
+│   │   ├── test_scenario_3_collaboration.py
+│   │   ├── test_scenario_4_time_tracking.py
+│   │   ├── test_scenario_5_analytics.py
+│   │   ├── test_scenario_6_rbac.py
+│   │   └── test_suite_contract.py
+│   └── container/                # smoke suite against a running server (§11.4)
+│       ├── README.md
 │       ├── conftest.py
-│       └── test_scenarios.py
+│       ├── smoke_support.py
+│       ├── test_smoke_journey.py
+│       ├── test_smoke_frontend.py
+│       └── test_container_suite_contract.py
 ├── scripts/
 │   ├── test                      # runs every suite (see §11.3)
-│   └── dev.sh                    # local dev: API + Vite dev server
+│   └── smoke                     # runs the container smoke suite against a base URL (§11.4)
 ├── docs/
 │   └── architecture.md           # this document
 ├── Dockerfile
@@ -1646,9 +1676,10 @@ with `npm --prefix frontend install` whenever a dependency changes, and commit i
 same change.
 
 **Where work happens.** Backend endpoints, services, models and migrations live in `app/`
-and `migrations/`. The web client lives in `frontend/`. Every test — backend, frontend and
-acceptance — lives under `tests/`, so `scripts/test` has one place to look. Container and
-pipeline files are `Dockerfile` and `.github/workflows/`.
+and `migrations/`. The web client lives in `frontend/`. Every test — backend, frontend,
+acceptance and the container smoke suite — lives under `tests/`, so `scripts/test` has one
+place to look. Container and pipeline files are `Dockerfile`, `docker-entrypoint.sh` and
+`.github/workflows/`; the two runner scripts are `scripts/test` and `scripts/smoke`.
 
 ---
 
@@ -1676,9 +1707,8 @@ export DATABASE_URL="sqlite+pysqlite:///./taskaty.db"
 npm --prefix frontend run dev
 ```
 
-`scripts/dev.sh` does steps 3–5 in one command. The API also serves the built frontend at
-`http://localhost:8000/` once `npm --prefix frontend run build` has produced
-`frontend/dist`.
+The API also serves the built frontend at `http://localhost:8000/` once
+`npm --prefix frontend run build` has produced `frontend/dist`.
 
 ### 11.2 Environment variables
 
@@ -1687,6 +1717,9 @@ npm --prefix frontend run dev
 | `DATABASE_URL` | `sqlite+pysqlite:///./taskaty.db` | SQLAlchemy URL. Production sets a `postgresql+psycopg://…` URL. |
 | `TASKATY_SECRET_KEY` | generated per process in dev | JWT signing key. **Required** in production; the app refuses to start without it when `TASKATY_ENV=production`. |
 | `TASKATY_ENV` | `development` | `development` \| `test` \| `production`. |
+| `TASKATY_BOOTSTRAP_ADMIN_EMAIL` | unset | Email of the first global `admin` account, created at startup. |
+| `TASKATY_BOOTSTRAP_ADMIN_PASSWORD` | unset | Password of that account. Must be set together with the email. |
+| `TASKATY_BOOTSTRAP_ADMIN_NAME` | `Taskaty Admin` | Display name of that account. |
 | `ACCESS_TOKEN_TTL_MINUTES` | `720` | Bearer token lifetime. |
 | `ATTACHMENT_DIR` | `./data/attachments` | Where uploaded files are stored. |
 | `MAX_ATTACHMENT_BYTES` | `10485760` (10 MiB) | Upload size limit. |
@@ -1696,6 +1729,20 @@ npm --prefix frontend run dev
 | `ALERT_INTERVAL_SECONDS` | `900` | How often the scheduler runs the sweep. |
 | `ALERT_INITIAL_DELAY_SECONDS` | `30` | Delay before the first scheduled run. |
 | `PORT` | `8000` | Port the API binds to. |
+
+**The bootstrap administrator.** When `TASKATY_BOOTSTRAP_ADMIN_EMAIL` and
+`TASKATY_BOOTSTRAP_ADMIN_PASSWORD` are both set, startup creates that account with the
+global role `admin` (`app/services/bootstrap.py`). It runs in the lifespan hook **after the
+migrations and before the alert scheduler**, so the `users` table exists and the account is
+there before the first sweep. The account is created through the same registration path as
+`POST /api/auth/register` — Argon2 hashing, email normalisation and the same validation
+rules — so a malformed email or a password shorter than 8 characters is rejected. The
+bootstrap is idempotent: an existing account with that email is left untouched, so
+restarting the container any number of times is safe. Setting only one of the two
+variables, or a value that breaks the registration rules, **fails startup** with a message
+naming the offending variable; the password is never logged and never returned. With
+neither variable set, nothing happens and the deployment has no administrator until one is
+created out of band.
 
 ### 11.3 `scripts/test` — the contract
 
@@ -1714,13 +1761,17 @@ It performs these steps in order, and stops at the first failure:
    `python3 -m venv .venv`; then install `requirements-dev.txt` unless
    `TASKATY_SKIP_INSTALL=1`. This makes the script self-sufficient: it works on a bare
    GitHub runner with no prior setup step.
-2. **Bootstrap the frontend dependencies.** If `frontend/node_modules` is missing, run
-   `npm --prefix frontend ci --no-audit --no-fund` (which requires the committed
-   `frontend/package-lock.json`, §10).
-3. **Backend tests** — `.venv/bin/python -m pytest tests/backend -q`.
-4. **Acceptance tests** — `.venv/bin/python -m pytest tests/acceptance -q`.
-5. **Frontend type check** — `npm --prefix frontend run typecheck` (`tsc --noEmit`).
-6. **Frontend UI tests** — `npm --prefix frontend run test:ui` (Vitest in run mode).
+2. **Backend tests** — `.venv/bin/python -m pytest tests/backend -q`.
+3. **Acceptance tests** — `.venv/bin/python -m pytest tests/acceptance -q`.
+4. **Container smoke suite** — `.venv/bin/python -m pytest tests/container -q`. The suite
+   skips itself when `TASKATY_BASE_URL` is unset, so this step stays green without a
+   running server; `scripts/smoke` runs it against a started container (§11.4).
+5. **Bootstrap the frontend dependencies.** Inside the `frontend/package.json` guard, if
+   `frontend/node_modules` is missing, run `npm --prefix frontend ci --no-audit --no-fund`
+   (which requires the committed `frontend/package-lock.json`, §10). This runs after the
+   container smoke suite and immediately before the frontend type check.
+6. **Frontend type check** — `npm --prefix frontend run typecheck` (`tsc --noEmit`).
+7. **Frontend UI tests** — `npm --prefix frontend run test:ui` (Vitest in run mode).
 
 Environment the script exports for the test processes:
 
@@ -1754,7 +1805,9 @@ The only filesystem path a test touches is `ATTACHMENT_DIR`, which the fixture p
 `tmp_path` directory so uploads are isolated and cleaned up automatically.
 
 **No network and no external services.** Nothing binds a port, nothing calls out. The
-frontend tests run in jsdom with the API client mocked at the `fetch` boundary.
+frontend tests run in jsdom with the API client mocked at the `fetch` boundary. The one
+exception is the container smoke suite, which talks to a server that is already running
+and skips itself when there is none (§11.4).
 
 ### 11.4 Testing strategy
 
@@ -1763,6 +1816,7 @@ frontend tests run in jsdom with the API client mocked at the `fetch` boundary.
 | Backend unit + API | `tests/backend/` | pytest, `httpx.ASGITransport` against the real app | Every acceptance criterion in issues #1–#8: auth and RBAC (`401`/`403`/`409`), workspace isolation, task CRUD, subtask nesting, dependency cycle rejection, attachment metadata, status transitions and notifications, comment mentions and blockers, approval, time entries and timers, the alert job and its idempotency, the analytics maths and the CSV export. |
 | Frontend UI | `tests/frontend/` | Vitest + @testing-library/react + jsdom | Sign-in form validation, the workspace list, the invite-member flow, rendering the board from API data, a drag-and-drop status change, the failed-move rollback, the analytics workload view, the velocity period switch and the CSV download trigger. |
 | Acceptance | `tests/acceptance/` | pytest driving the HTTP API end to end | The six scenarios of issue #12: onboarding, task lifecycle, collaboration, time tracking, analytics and RBAC. Each scenario asserts with a readable message naming the criterion it checks, so a failure says which story broke. |
+| Container smoke | `tests/container/` | pytest driving a **running** Taskaty server over real HTTP | The shipped image end to end: the container entrypoint, the migrations against the `/data` volume, the environment configuration, the real HTTP server, the attachment store and the compiled frontend bundle. One ordered journey walks the whole feature set — auth, workspace and members, project and milestone, task breakdown with subtask / dependency / attachment / multi-assignee, the four workflow stages and the board / list / timeline views, comments with `@mention` / blocker / approval, time tracking with the timer, the deadline-alert sweep and its idempotency, analytics and the JSON and CSV status report, the `403`s for a plain member — and a second file checks that the compiled frontend is served. |
 
 **Fixtures.** `tests/conftest.py` provides:
 
@@ -1783,6 +1837,50 @@ database, so tests can run in any order and in parallel.
 matchers and installs a `fetch` mock helper. Drag-and-drop is exercised through
 `@dnd-kit`'s keyboard sensor (`Space` to pick up, arrow keys to move, `Space` to drop),
 which is both the accessible path and the one that works in jsdom.
+
+**The container smoke suite.** `tests/container/` is the only suite that does not call the
+application in-process: every request goes through `httpx` to a server that is already
+running, so it exercises what the image actually ships. It is driven by
+
+```bash
+bash scripts/smoke                      # against http://127.0.0.1:8000
+bash scripts/smoke http://host:8000     # against another base URL
+```
+
+`scripts/smoke` takes the base URL as its first argument (default
+`http://127.0.0.1:8000`), exports it as `TASKATY_BASE_URL`, runs
+`.venv/bin/python -m pytest tests/container -q` and exits non-zero when a check fails. It
+bootstraps `.venv` the same way `scripts/test` does, so it works on a bare runner;
+`TASKATY_SKIP_INSTALL=1` reuses an existing environment. It adds no service and no
+dependency beyond `requirements-dev.txt`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TASKATY_BASE_URL` | unset | Base URL of the running server. **When it is unset the suite is skipped, not failed**, so `bash scripts/test` stays green without a running server. |
+| `TASKATY_ADMIN_EMAIL` | unset | Email of an existing account with the global `admin` role, used to run the deadline-alert sweep. |
+| `TASKATY_ADMIN_PASSWORD` | unset | Password of that account. |
+
+`POST /api/jobs/deadline-alerts` is a global-admin endpoint and no HTTP endpoint grants the
+global admin role, so the sweep can only be driven over HTTP with the credentials of an
+administrator that already exists. When `TASKATY_ADMIN_EMAIL` and `TASKATY_ADMIN_PASSWORD`
+are unset, that one check is skipped with a message saying so and every other use case
+still runs. The pipelines start the container with the bootstrap administrator variables
+(§11.2) and pass the same credentials to the suite, so the check runs there.
+
+Two things behave differently from the in-process acceptance suite, and the checks are
+written for the live behaviour: the server runs its own alert sweep every
+`ALERT_INTERVAL_SECONDS`, so a notification the sweep check expects can already exist and
+the check asserts on what each recipient ends up with rather than on the counters of the
+first run; and every date in the journey is computed from the runner's clock, so the suite
+must run against a server whose clock agrees with the runner's.
+
+Every expectation goes through `smoke_support.expect()`, which raises `SmokeError` with a
+message naming the use case, for example
+`CONTAINER SMOKE CHECK NOT MET — use case 5 — workflow, board, list and timeline: …`, so a
+red run says which feature of the shipped image broke. The suite's own contract
+(`test_container_suite_contract.py`) checks that it is wired into `scripts/smoke` and
+`scripts/test`, that it is documented in `tests/container/README.md`, and that it skips
+itself when `TASKATY_BASE_URL` is unset; those checks need no running server.
 
 ---
 
@@ -1854,97 +1952,159 @@ The `ci` job runs on every pull request and on pushes to `main`:
 5. `docker build -t app:ci .` when a `Dockerfile` exists.
 6. Start the container detached and wait for its `HEALTHCHECK` to report `healthy`
    (the workflow polls `docker inspect --format '{{.State.Health.Status}}'` for up to two
-   minutes and dumps `docker logs` on failure).
+   minutes and dumps `docker logs` on failure), then check `GET /healthz` and that `GET /`
+   serves the compiled frontend.
+7. **Container smoke test** — `bash scripts/smoke http://127.0.0.1:8000`, after the health
+   check, drives the container that was just built through the whole feature set over real
+   HTTP (§11.4). A failing check fails the job, so a container that is healthy but whose
+   API or frontend bundle is broken can no longer pass.
+8. **Stop and remove the container** — runs with `if: always()`, so the container is
+   removed even when the smoke step fails; on a failed job it first prints the last 100
+   lines of `docker logs`, so the job log stays readable.
+
+The container is started with `TASKATY_BOOTSTRAP_ADMIN_EMAIL` and
+`TASKATY_BOOTSTRAP_ADMIN_PASSWORD` set to throwaway CI values, and the same two values are
+passed to the smoke step as `TASKATY_ADMIN_EMAIL` / `TASKATY_ADMIN_PASSWORD`, so the
+deadline-alert sweep check runs instead of skipping. Both are supplied through step `env:`
+and never echoed, so the password does not appear in the job log. The smoke step reuses the
+`.venv` that `scripts/test` already bootstrapped, so it adds no service and no dependency
+beyond `requirements-dev.txt`.
 
 A pull request that changes only documentation still runs the whole pipeline, which is how
 issue #11's "the `ci` check is green on a documentation-only pull request" criterion is
-proven.
+proven. `ci` remains the single required check on `main`.
 
 ### 12.3 CD (`.github/workflows/cd.yml`)
 
-Issue #11 requires that **pushing a version tag publishes the image and creates the
-release**. The current `cd.yml` triggers on `release: published`, which is the wrong
-direction — the release has to be the *result* of the tag push, not its precondition. The
-CD workflow is therefore specified as:
+Pushing a version tag publishes the image and creates the release. The workflow triggers on
+`push` of a tag matching `v*.*.*` and on `workflow_dispatch` with an explicit `tag` input,
+which re-runs delivery for an existing tag.
+
+**Permissions.** The workflow-level block is `contents: read` — least privilege by default.
+The `deliver` job declares its own `permissions`:
 
 ```yaml
-name: CD
-
-on:
-  push:
-    tags: ['v*.*.*']          # v1.0.0, v1.2.3, v2.0.0-rc.1
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing version tag to publish'
-        required: true
-
 permissions:
-  contents: write             # create the GitHub Release
-  packages: write             # push to GHCR
+  contents: read              # least privilege by default; the deliver job elevates below
 
 jobs:
   deliver:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0      # full history so the release notes can be generated
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.12' }
-      - uses: actions/setup-node@v4
-        with: { node-version: '20' }
-      - name: Tests
-        run: bash scripts/test
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
-          docker push "$IMAGE:$TAG"
-          docker push "$IMAGE:latest"
-      - name: Verify the published image
-        run: |                       # same health wait as ci.yml, against the pushed tag
-          ...
-      - name: Create the GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --generate-notes --title "Taskaty $TAG" \
-              --notes "Container image: ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+    permissions:
+      contents: write         # create the GitHub Release and attach the image asset
+      packages: write         # push to GHCR
 ```
+
+`packages: write` is what makes the token used by `docker/login-action` and `docker push`
+carry the package scope, and `contents: write` is what allows the release to be created and
+the image asset to be attached with the default `GITHUB_TOKEN`.
+
+**One resolution of the tag and the image name.** A `meta` step resolves both once, and
+every later step consumes its outputs:
+
+```yaml
+      - name: Resolve the version tag and the image name
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+```
+
+The build, the push, the verification and the release step all read
+`steps.meta.outputs.tag` / `steps.meta.outputs.image`, so the artefact that is verified is
+provably the one that was pushed. The tag reaches every step through `env:` and is never
+interpolated into a `run:` script.
 
 The flow, in order:
 
-1. **Trigger.** Pushing a tag matching `v*.*.*` starts the workflow. `workflow_dispatch`
-   with an explicit `tag` input re-runs delivery for an existing tag.
-2. **Gate.** `bash scripts/test` runs first, so a tag that does not pass the full suite
-   never produces an image or a release.
-3. **Publish.** The image is built and pushed to `ghcr.io/futurxcompany/taskaty` with two
-   tags: the version tag and `latest`.
-4. **Verify.** The pushed image is started and must report `healthy` through its
-   `HEALTHCHECK`, exactly as in CI — the artefact that was published is the one that is
-   checked.
-5. **Release.** `gh release create` creates the GitHub Release for the tag with
-   auto-generated notes and the image reference. The step is idempotent: if a release for
-   the tag already exists (`gh release view` succeeds) it is left alone, so re-running the
-   workflow does not fail.
+1. **Checkout.** `actions/checkout@v4` with `ref: ${{ github.event.inputs.tag || github.ref }}`
+   and `fetch-depth: 0`, so the release notes can be generated from the full history.
+2. **Gate.** `bash scripts/test` runs before anything is published, so a tag that does not
+   pass the full suite never produces an image or a release.
+3. **Log in to GHCR** with `docker/login-action@v3` and the default `GITHUB_TOKEN`.
+4. **Inspect the GHCR package.** A non-fatal diagnostic step queries
+   `/orgs/<owner>/packages/container/taskaty` and `/user/packages/container/taskaty` with
+   `gh api` and prints whether the package exists and whether it is reported as linked to
+   the repository. It never fails the job; it exists so that a denied push can be diagnosed
+   from the log.
+5. **Build and publish.** `docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .`, then both
+   pushes are wrapped in a single condition:
 
-`permissions: contents: write` is what allows the workflow to create the release with the
-default `GITHUB_TOKEN`; `packages: write` allows the GHCR push.
+   ```bash
+   if docker push "$IMAGE:$TAG" && docker push "$IMAGE:latest"; then
+     echo "channel=ghcr" >> "$GITHUB_OUTPUT"
+     echo "Published $IMAGE:$TAG to GHCR."
+   else
+     echo "::warning::GHCR denied the push; delivering the image as a release asset instead."
+     ASSET="taskaty-${TAG}-image.tar.gz"
+     docker save "$IMAGE:$TAG" | gzip -9 > "$ASSET"
+     echo "channel=release-asset" >> "$GITHUB_OUTPUT"
+     echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+     echo "Saved the image to $ASSET."
+   fi
+   ```
+
+   **GHCR is the primary delivery channel.** The `&&` short-circuits, so a denied push of
+   the version tag means `latest` is not pushed either — and because both pushes sit inside
+   the `if` condition, the failure does not trip `set -e`: the step takes the `else` branch
+   and **does not fail**. It emits a `::warning::`, `docker save`s the image, gzips it to
+   `taskaty-<tag>-image.tar.gz` and records `channel=release-asset` and the asset name as
+   step outputs, so the image is delivered as a GitHub Release asset instead. Only a
+   failure outside that condition — the `docker build`, or the `docker save` — fails the
+   step.
+6. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
+   the release asset when that was the channel, and starts *that* reference — never the
+   local build output. It checks that the image declares a `HEALTHCHECK`, waits for it to
+   report `healthy`, checks `GET /healthz` and that `GET /` serves the compiled frontend,
+   and then runs `bash scripts/smoke http://127.0.0.1:8000` — the container smoke suite of
+   §11.4 — against the delivered image. A `trap cleanup EXIT` removes the container even
+   when a check fails, printing the last 100 lines of `docker logs` first.
+7. **Create the GitHub Release.** The step first maps the delivery channel to a label and
+   fails when the publish step reported no channel at all:
+
+   ```bash
+   case "$CHANNEL" in
+     ghcr)          DELIVERY_CHANNEL="GitHub Container Registry (GHCR)" ;;
+     release-asset) DELIVERY_CHANNEL="GitHub Release asset \`$ASSET\`" ;;
+     *)             echo "The publish step reported no delivery channel; no release is created." >&2
+                    exit 1 ;;
+   esac
+   ```
+
+   The release is created with the generated notes only —
+   `gh release create "$TAG" --generate-notes --title "Taskaty $TAG"` — with **no notes text
+   on the same call**, so the generated notes are never overwritten. The body is then read
+   back with `gh release view "$TAG" --json body --jq '.body // ""'` into a temporary file,
+   and a `## Delivery` block naming the delivery channel and the image reference is appended
+   with `gh release edit "$TAG" --notes-file`, **only when the marker `Delivery channel:`
+   is absent** from the body.
+
+   The step is idempotent in three cases: no release for the tag yet → create it and append
+   the block; a release exists without the block → append it, which repairs a release left
+   behind by a half-failed run; a release exists with the block → nothing is written. When
+   the image was delivered as a release asset, it is attached with
+   `gh release upload --clobber`.
+8. **Report the delivery channel.** A final step with `if: always()` writes the version, the
+   image reference and which channel delivered the image (GHCR, the release asset, or
+   nothing when the publish step did not complete) to the job summary.
+
+The container is started with the bootstrap administrator variables (§11.2) and the same
+credentials are passed to the smoke step as `TASKATY_ADMIN_EMAIL` /
+`TASKATY_ADMIN_PASSWORD`, so the deadline-alert sweep check runs against the published
+image instead of skipping.
 
 ### 12.4 Versioning
 
 The API reports its version at `/healthz`. Releases are tagged `vMAJOR.MINOR.PATCH`;
-`v1.0.0` is the first release that covers issues #1–#12.
+`v1.0.0` is the first release that covers issues #1–#12. Pushing the tag runs `cd.yml`
+(§12.3): the image is published to `ghcr.io/futurxcompany/taskaty` with the version tag and
+`latest`, the delivered artefact is verified, and the GitHub Release is created for the tag.
 
 ---
 
