@@ -1999,6 +1999,31 @@ jobs:
 carry the package scope, and `contents: write` is what allows the release to be created and
 the image asset to be attached with the default `GITHUB_TOKEN`.
 
+**The delivery channel as a job output.** The `deliver` job declares `outputs` sourced from
+the `meta` and `publish` steps:
+
+```yaml
+    outputs:
+      channel: ${{ steps.publish.outputs.channel }}   # ghcr | release-asset
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      asset: ${{ steps.publish.outputs.asset }}
+```
+
+`channel` is `ghcr` when the image reached the registry and `release-asset` when the push
+did not complete and the image was delivered as a release asset.
+
+**What a job output is, and is not.** A job output is consumable only inside the workflow:
+a downstream job reads it as `needs.deliver.outputs.channel` (and `.image`, `.tag`,
+`.asset`). It is **not** an observable surface of the run on its own — the GitHub REST job
+resource has no `outputs` field, so
+`GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` does not return it, and the run UI
+does not display job outputs. `deliver` is currently the only job in the workflow, so
+nothing consumes these outputs yet; the block is kept as a machine-readable record of the
+delivery channel for a downstream job added later. What makes the channel visible in the
+run itself is the pair of channel-specific steps and their notices described in step 6
+below.
+
 **One resolution of the tag and the image name.** A `meta` step resolves both once, and
 every later step consumes its outputs:
 
@@ -2041,7 +2066,7 @@ The flow, in order:
      echo "channel=ghcr" >> "$GITHUB_OUTPUT"
      echo "Published $IMAGE:$TAG to GHCR."
    else
-     echo "::warning::GHCR denied the push; delivering the image as a release asset instead."
+     echo "::warning::The registry push did not complete; delivering the image as a release asset instead."
      ASSET="taskaty-${TAG}-image.tar.gz"
      docker save "$IMAGE:$TAG" | gzip -9 > "$ASSET"
      echo "channel=release-asset" >> "$GITHUB_OUTPUT"
@@ -2058,14 +2083,44 @@ The flow, in order:
    step outputs, so the image is delivered as a GitHub Release asset instead. Only a
    failure outside that condition — the `docker build`, or the `docker save` — fails the
    step.
-6. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
+6. **Channel-specific step names.** Two conditional steps follow the publish step, and
+   exactly one of them runs:
+
+   ```yaml
+      - name: Delivery channel: GHCR
+        if: steps.publish.outputs.channel == 'ghcr'
+        ...
+      - name: Delivery channel: release asset
+        if: steps.publish.outputs.channel == 'release-asset'
+        ...
+   ```
+
+   The step list of the run therefore names the channel that delivered the image: the step
+   that ran is green and the other one is reported as skipped. Neither step pushes or
+   uploads anything — the push happens in `Build and publish` and the asset is attached to
+   the release in step 8 — so the names describe the channel, not an action performed
+   there. Each step also emits a `::notice::` annotation naming the channel and the image
+   reference (`$IMAGE:$TAG`, plus the asset name on the fallback), so the run's annotations
+   state the channel as well.
+
+   Both notices are emitted **before** `Verify the delivered image` runs, so they state
+   only what has happened at that point — the image was pushed to GHCR, or saved as the
+   release asset, and verification follows — and never that the run succeeded: a run whose
+   verification or release step fails still carries the notice. The fallback notice says
+   the registry push did not complete rather than that GHCR denied it, because the `&&` in
+   the publish step also takes the `else` branch when only the `latest` push fails.
+
+   The channel is therefore visible in the run's step list and in its annotations, in
+   addition to the job summary below and the release notes; a green `deliver` job no longer
+   hides which channel was used.
+7. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
    the release asset when that was the channel, and starts *that* reference — never the
    local build output. It checks that the image declares a `HEALTHCHECK`, waits for it to
    report `healthy`, checks `GET /healthz` and that `GET /` serves the compiled frontend,
    and then runs `bash scripts/smoke http://127.0.0.1:8000` — the container smoke suite of
    §11.4 — against the delivered image. A `trap cleanup EXIT` removes the container even
    when a check fails, printing the last 100 lines of `docker logs` first.
-7. **Create the GitHub Release.** The step first maps the delivery channel to a label and
+8. **Create the GitHub Release.** The step first maps the delivery channel to a label and
    fails when the publish step reported no channel at all:
 
    ```bash
@@ -2090,7 +2145,7 @@ The flow, in order:
    behind by a half-failed run; a release exists with the block → nothing is written. When
    the image was delivered as a release asset, it is attached with
    `gh release upload --clobber`.
-8. **Report the delivery channel.** A final step with `if: always()` writes the version, the
+9. **Report the delivery channel.** A final step with `if: always()` writes the version, the
    image reference and which channel delivered the image (GHCR, the release asset, or
    nothing when the publish step did not complete) to the job summary.
 
@@ -2115,7 +2170,7 @@ each would add infrastructure that would slow the first release down.
 
 - **Push-based real-time updates.** v1.0.0 polls (§9). The SSE endpoint
   `GET /api/projects/{id}/events` is designed but not built.
-- **Email and push notifications.** Notifications are in-app only. The `notifications`
+- **Email and push notifications.** Notifications are in-app only; the `notifications`
   table is the delivery record; an email transport can be added behind it later.
 - **Password reset, email verification, OAuth/SSO and multi-factor authentication.**
   v1.0.0 has email + password sign-up and sign-in with bearer tokens.

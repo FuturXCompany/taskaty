@@ -18,6 +18,17 @@ jobs:
     permissions:
       contents: write         # create the GitHub Release and attach the image asset
       packages: write         # push to GHCR
+    outputs:
+      # Job outputs are consumable only inside this workflow, by a downstream job, as
+      # needs.deliver.outputs.<name>. They are not part of the GitHub REST job resource and
+      # are not shown in the run UI, so they are not an observable surface of the run on
+      # their own: they are kept as a machine-readable record of the delivery channel for
+      # a job added after this one. The channel is surfaced in the run itself by the two
+      # channel-specific steps below.
+      channel: ${{ steps.publish.outputs.channel }}
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      asset: ${{ steps.publish.outputs.asset }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,13 +117,43 @@ jobs:
             echo "channel=ghcr" >> "$GITHUB_OUTPUT"
             echo "Published $IMAGE:$TAG to GHCR."
           else
-            echo "::warning::GHCR denied the push; delivering the image as a release asset instead."
+            echo "::warning::The registry push did not complete; delivering the image as a release asset instead."
             ASSET="taskaty-${TAG}-image.tar.gz"
             docker save "$IMAGE:$TAG" | gzip -9 > "$ASSET"
             echo "channel=release-asset" >> "$GITHUB_OUTPUT"
             echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
             echo "Saved the image to $ASSET."
           fi
+
+      # Exactly one of the next two steps runs, so the step list of the run itself names
+      # the channel that delivered the image. Neither step pushes or uploads anything: the
+      # push happens in "Build and publish" and the asset is attached to the release in
+      # "Create the GitHub Release". They exist to name the channel in the run's step list
+      # and to emit a notice annotation. Both notices are emitted before the delivered
+      # image is verified, so they state what has happened at that point and not that the
+      # run succeeded.
+      - name: Delivery channel: GHCR
+        if: steps.publish.outputs.channel == 'ghcr'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=Delivery channel (GHCR)::The image $IMAGE:$TAG was pushed to the GitHub Container Registry; verification of the delivered image follows."
+          echo "Delivery channel: GHCR ($IMAGE:$TAG)"
+
+      - name: Delivery channel: release asset
+        if: steps.publish.outputs.channel == 'release-asset'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.publish.outputs.asset }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=Delivery channel (release asset)::The registry push did not complete, so the image $IMAGE:$TAG was saved as the release asset $ASSET; verification of the delivered image follows."
+          echo "Delivery channel: release asset ($ASSET) for $IMAGE:$TAG"
 
       - name: Verify the delivered image
         shell: bash
