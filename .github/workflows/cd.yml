@@ -16,7 +16,7 @@ jobs:
   deliver:
     runs-on: ubuntu-latest
     permissions:
-      contents: write         # create the GitHub Release
+      contents: write         # create the GitHub Release and attach the image asset
       packages: write         # push to GHCR
     steps:
       - uses: actions/checkout@v4
@@ -27,9 +27,12 @@ jobs:
       - name: Resolve the version tag and the image name
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
@@ -66,33 +69,80 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
-        shell: bash
+      - name: Inspect the GHCR package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: taskaty
         run: |
-          set -euo pipefail
-          IMAGE="${{ steps.meta.outputs.image }}"
-          TAG="${{ steps.meta.outputs.tag }}"
-          docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
-          docker push "$IMAGE:$TAG"
-          docker push "$IMAGE:latest"
+          set -uo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "Checking whether the GHCR package '$PACKAGE' exists and is linked to $GITHUB_REPOSITORY."
+          for endpoint in "/orgs/$OWNER/packages/container/$PACKAGE" "/user/packages/container/$PACKAGE"; do
+            echo "--- GET $endpoint"
+            if body=$(gh api "$endpoint" 2>&1); then
+              echo "$body" | head -c 2000
+              echo
+              if echo "$body" | grep -q "\"$GITHUB_REPOSITORY\""; then
+                echo "Result: the package is linked to $GITHUB_REPOSITORY."
+              else
+                echo "Result: the package exists but is not reported as linked to $GITHUB_REPOSITORY."
+              fi
+            else
+              echo "Result: $body"
+            fi
+          done
 
-      - name: Verify the published image
+      - name: Build and publish
+        id: publish
         shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          IMAGE="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
+          docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .
+
+          if docker push "$IMAGE:$TAG" && docker push "$IMAGE:latest"; then
+            echo "channel=ghcr" >> "$GITHUB_OUTPUT"
+            echo "Published $IMAGE:$TAG to GHCR."
+          else
+            echo "::warning::GHCR denied the push; delivering the image as a release asset instead."
+            ASSET="taskaty-${TAG}-image.tar.gz"
+            docker save "$IMAGE:$TAG" | gzip -9 > "$ASSET"
+            echo "channel=release-asset" >> "$GITHUB_OUTPUT"
+            echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+            echo "Saved the image to $ASSET."
+          fi
+
+      - name: Verify the delivered image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          CHANNEL: ${{ steps.publish.outputs.channel }}
+          ASSET: ${{ steps.publish.outputs.asset }}
+        run: |
+          set -euo pipefail
 
           cleanup() {
             docker rm -f app >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
-          # Check the artefact that was actually published, not the local build output.
-          docker pull "$IMAGE"
-          docker run -d --name app -p 8000:8000 "$IMAGE"
+          # Verify the artefact that was actually delivered, not the local build output.
+          if [ "$CHANNEL" = "ghcr" ]; then
+            echo "Verifying the image pulled from GHCR: $IMAGE:$TAG"
+            docker pull "$IMAGE:$TAG"
+          else
+            echo "Verifying the image from the release asset: $ASSET"
+            docker load -i "$ASSET"
+          fi
+          REF="$IMAGE:$TAG"
 
-          if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$IMAGE")" != "yes" ]; then
-            echo "The published image declares no HEALTHCHECK." >&2
+          docker run -d --name app -p 8000:8000 "$REF"
+
+          if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$REF")" != "yes" ]; then
+            echo "The delivered image declares no HEALTHCHECK." >&2
             docker logs app || true
             exit 1
           fi
@@ -110,7 +160,7 @@ jobs:
           done
 
           if [ "$(docker inspect --format '{{.State.Health.Status}}' app)" != "healthy" ]; then
-            echo "The published image did not become healthy (its HEALTHCHECK)." >&2
+            echo "The delivered image did not become healthy (its HEALTHCHECK)." >&2
             docker logs app || true
             exit 1
           fi
@@ -122,17 +172,53 @@ jobs:
           echo "GET / (compiled frontend):"
           curl -fsS http://127.0.0.1:8000/ -o /tmp/index.html
           grep -q '<div id="root">' /tmp/index.html
-          echo "The published image serves the API and the compiled frontend."
+          echo "The delivered image serves the API and the compiled frontend."
 
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          CHANNEL: ${{ steps.publish.outputs.channel }}
+          ASSET: ${{ steps.publish.outputs.asset }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          IMAGE="${{ steps.meta.outputs.image }}:$TAG"
+          set -euo pipefail
+          if [ "$CHANNEL" = "ghcr" ]; then
+            DELIVERY="Container image: $IMAGE:$TAG (published to GHCR)"
+          else
+            DELIVERY="Container image: $IMAGE:$TAG (attached to this release as $ASSET)"
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "A release for $TAG already exists; leaving it unchanged."
+            echo "A release for $TAG already exists; leaving its notes unchanged."
           else
             gh release create "$TAG" --generate-notes --title "Taskaty $TAG" \
-              --notes "Container image: $IMAGE"
+              --notes "$DELIVERY"
           fi
+
+          if [ "$CHANNEL" = "release-asset" ]; then
+            gh release upload "$TAG" "$ASSET" --clobber
+            echo "Uploaded $ASSET to the $TAG release."
+          fi
+
+      - name: Report the delivery channel
+        if: always()
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          CHANNEL: ${{ steps.publish.outputs.channel }}
+          ASSET: ${{ steps.publish.outputs.asset }}
+        run: |
+          {
+            echo "## Delivery"
+            echo
+            echo "- Version: \`$TAG\`"
+            echo "- Image: \`$IMAGE:$TAG\`"
+            if [ "$CHANNEL" = "ghcr" ]; then
+              echo "- Delivered by: GHCR (\`$IMAGE:$TAG\`)"
+            elif [ "$CHANNEL" = "release-asset" ]; then
+              echo "- Delivered by: GitHub Release asset (\`$ASSET\`)"
+            else
+              echo "- Delivered by: nothing (the publish step did not complete)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
