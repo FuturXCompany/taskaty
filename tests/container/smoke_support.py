@@ -70,7 +70,16 @@ class Actor:
     headers: dict
 
 
-def api(client, method: str, path: str, *, criterion: str, status: int, actor: Any = None, **kwargs):
+def api(
+    client,
+    method: str,
+    path: str,
+    *,
+    criterion: str,
+    status: int,
+    actor: Any = None,
+    **kwargs,
+):
     """Call the running server as ``actor`` and fail with a readable message."""
     headers = dict(actor.headers) if actor is not None else {}
     response = client.request(method, path, headers=headers, **kwargs)
@@ -82,7 +91,14 @@ def api(client, method: str, path: str, *, criterion: str, status: int, actor: A
     return response
 
 
-def register(client, *, email: str, display_name: str, criterion: str, password: str = PASSWORD) -> Actor:
+def register(
+    client,
+    *,
+    email: str,
+    display_name: str,
+    criterion: str,
+    password: str = PASSWORD,
+) -> Actor:
     """Sign a new account up and return it with the token the sign-up response carries."""
     response = api(
         client,
