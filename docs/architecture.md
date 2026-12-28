@@ -1999,11 +1999,8 @@ jobs:
 carry the package scope, and `contents: write` is what allows the release to be created and
 the image asset to be attached with the default `GITHUB_TOKEN`.
 
-**The delivery channel is a job output.** The `deliver` job declares `outputs` sourced from
-the `meta` and `publish` steps, so the channel and the image reference are part of the
-run's job graph and are returned by the run API
-(`GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`) instead of living only in the job
-summary:
+**The delivery channel as a job output.** The `deliver` job declares `outputs` sourced from
+the `meta` and `publish` steps:
 
 ```yaml
     outputs:
@@ -2014,8 +2011,18 @@ summary:
 ```
 
 `channel` is `ghcr` when the image reached the registry and `release-asset` when the push
-was denied and the image was delivered as a release asset, so the two outcomes are
-distinguishable from the run itself.
+did not complete and the image was delivered as a release asset.
+
+**What a job output is, and is not.** A job output is consumable only inside the workflow:
+a downstream job reads it as `needs.deliver.outputs.channel` (and `.image`, `.tag`,
+`.asset`). It is **not** an observable surface of the run on its own — the GitHub REST job
+resource has no `outputs` field, so
+`GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` does not return it, and the run UI
+does not display job outputs. `deliver` is currently the only job in the workflow, so
+nothing consumes these outputs yet; the block is kept as a machine-readable record of the
+delivery channel for a downstream job added later. What makes the channel visible in the
+run itself is the pair of channel-specific steps and their notices described in step 6
+below.
 
 **One resolution of the tag and the image name.** A `meta` step resolves both once, and
 every later step consumes its outputs:
@@ -2059,7 +2066,7 @@ The flow, in order:
      echo "channel=ghcr" >> "$GITHUB_OUTPUT"
      echo "Published $IMAGE:$TAG to GHCR."
    else
-     echo "::warning::GHCR denied the push; delivering the image as a release asset instead."
+     echo "::warning::The registry push did not complete; delivering the image as a release asset instead."
      ASSET="taskaty-${TAG}-image.tar.gz"
      docker save "$IMAGE:$TAG" | gzip -9 > "$ASSET"
      echo "channel=release-asset" >> "$GITHUB_OUTPUT"
@@ -2080,21 +2087,32 @@ The flow, in order:
    exactly one of them runs:
 
    ```yaml
-      - name: Publish the image to GHCR
+      - name: Delivery channel: GHCR
         if: steps.publish.outputs.channel == 'ghcr'
         ...
-      - name: Deliver the image as a release asset
+      - name: Delivery channel: release asset
         if: steps.publish.outputs.channel == 'release-asset'
         ...
    ```
 
    The step list of the run therefore names the channel that delivered the image: the step
-   that ran is green and the other one is reported as skipped. Each of the two steps also
-   emits a `::notice::` annotation naming the channel and the image reference
-   (`$IMAGE:$TAG`, plus the asset name on the fallback), so the run's annotations state the
-   channel as well. Together with the job output above and the job summary below, the
-   channel is visible in the run's step list, its job outputs, its annotations and its
-   summary — a green `deliver` job no longer hides which channel was used.
+   that ran is green and the other one is reported as skipped. Neither step pushes or
+   uploads anything — the push happens in `Build and publish` and the asset is attached to
+   the release in step 8 — so the names describe the channel, not an action performed
+   there. Each step also emits a `::notice::` annotation naming the channel and the image
+   reference (`$IMAGE:$TAG`, plus the asset name on the fallback), so the run's annotations
+   state the channel as well.
+
+   Both notices are emitted **before** `Verify the delivered image` runs, so they state
+   only what has happened at that point — the image was pushed to GHCR, or saved as the
+   release asset, and verification follows — and never that the run succeeded: a run whose
+   verification or release step fails still carries the notice. The fallback notice says
+   the registry push did not complete rather than that GHCR denied it, because the `&&` in
+   the publish step also takes the `else` branch when only the `latest` push fails.
+
+   The channel is therefore visible in the run's step list and in its annotations, in
+   addition to the job summary below and the release notes; a green `deliver` job no longer
+   hides which channel was used.
 7. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
    the release asset when that was the channel, and starts *that* reference — never the
    local build output. It checks that the image declares a `HEALTHCHECK`, waits for it to
