@@ -121,11 +121,19 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           CHANNEL: ${{ steps.publish.outputs.channel }}
           ASSET: ${{ steps.publish.outputs.asset }}
+          TASKATY_ADMIN_EMAIL: ci-admin@example.com
+          TASKATY_ADMIN_PASSWORD: ci-smoke-admin-password
         run: |
           set -euo pipefail
 
           cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "Container logs (last 100 lines):" >&2
+              docker logs --tail 100 app >&2 || true
+            fi
             docker rm -f app >/dev/null 2>&1 || true
+            exit "$status"
           }
           trap cleanup EXIT
 
@@ -139,7 +147,13 @@ jobs:
           fi
           REF="$IMAGE:$TAG"
 
-          docker run -d --name app -p 8000:8000 "$REF"
+          # The bootstrap administrator is the global admin account the container smoke
+          # suite needs to run the deadline-alert sweep. Both values are throwaway CI
+          # values and are never printed.
+          docker run -d --name app -p 8000:8000 \
+            -e TASKATY_BOOTSTRAP_ADMIN_EMAIL="$TASKATY_ADMIN_EMAIL" \
+            -e TASKATY_BOOTSTRAP_ADMIN_PASSWORD="$TASKATY_ADMIN_PASSWORD" \
+            "$REF"
 
           if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$REF")" != "yes" ]; then
             echo "The delivered image declares no HEALTHCHECK." >&2
@@ -173,6 +187,10 @@ jobs:
           curl -fsS http://127.0.0.1:8000/ -o /tmp/index.html
           grep -q '<div id="root">' /tmp/index.html
           echo "The delivered image serves the API and the compiled frontend."
+
+          echo "Container smoke suite against the published image $REF:"
+          bash scripts/smoke http://127.0.0.1:8000
+          echo "The delivered image passed the container smoke suite."
 
       - name: Create the GitHub Release
         env:

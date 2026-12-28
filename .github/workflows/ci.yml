@@ -42,10 +42,19 @@ jobs:
       - name: Check the container
         if: hashFiles('Dockerfile') != ''
         shell: bash
+        env:
+          TASKATY_ADMIN_EMAIL: ci-admin@example.com
+          TASKATY_ADMIN_PASSWORD: ci-smoke-admin-password
         run: |
           set -euo pipefail
           IMAGE="app:ci"
-          docker run -d --name app -p 8000:8000 "$IMAGE"
+          # The bootstrap administrator is the global admin account the container smoke
+          # suite needs to run the deadline-alert sweep. Both values are throwaway CI
+          # values and are never printed.
+          docker run -d --name app -p 8000:8000 \
+            -e TASKATY_BOOTSTRAP_ADMIN_EMAIL="$TASKATY_ADMIN_EMAIL" \
+            -e TASKATY_BOOTSTRAP_ADMIN_PASSWORD="$TASKATY_ADMIN_PASSWORD" \
+            "$IMAGE"
 
           if [ "$(docker inspect --format '{{if .Config.Healthcheck}}yes{{end}}' "$IMAGE")" != "yes" ]; then
             echo "The image declares no HEALTHCHECK." >&2
@@ -80,3 +89,30 @@ jobs:
           head -n 20 /tmp/index.html
           grep -q '<div id="root">' /tmp/index.html
           echo "The container serves the API and the compiled frontend."
+
+      - name: Container smoke test
+        if: hashFiles('Dockerfile') != ''
+        shell: bash
+        env:
+          TASKATY_ADMIN_EMAIL: ci-admin@example.com
+          TASKATY_ADMIN_PASSWORD: ci-smoke-admin-password
+        run: |
+          set -euo pipefail
+          # Drives the container that was just built and started through every use case
+          # over real HTTP. The suite exits non-zero when a check fails, which fails the
+          # job, so a healthy container with a broken API or bundle cannot pass.
+          bash scripts/smoke http://127.0.0.1:8000
+
+      - name: Stop and remove the container
+        if: always() && hashFiles('Dockerfile') != ''
+        shell: bash
+        run: |
+          set -uo pipefail
+          if docker inspect app >/dev/null 2>&1; then
+            if [ "${{ job.status }}" != "success" ]; then
+              echo "Container logs (last 100 lines):"
+              docker logs --tail 100 app || true
+            fi
+            docker rm -f app >/dev/null 2>&1 || true
+            echo "Stopped and removed the container."
+          fi
