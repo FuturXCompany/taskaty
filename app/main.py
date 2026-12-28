@@ -26,6 +26,7 @@ from .db import create_engine_from_settings, create_session_factory
 from .errors import ApiError, register_error_handlers
 from .jobs.scheduler import start_scheduler
 from .security import configure_password_hasher
+from .services.bootstrap import bootstrap_admin
 
 logger = logging.getLogger("taskaty")
 
@@ -74,8 +75,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         scheduler_task = None
         if settings.taskaty_env != "test":
             _run_migrations(settings)
-            if settings.alert_scheduler_enabled:
-                scheduler_task = start_scheduler(app)
+        # The first administrator, when the environment asks for one. It runs after the
+        # migrations so the users table exists, and it is idempotent, so every restart of
+        # the container is safe.
+        bootstrap_admin(settings, session_factory)
+        if settings.taskaty_env != "test" and settings.alert_scheduler_enabled:
+            scheduler_task = start_scheduler(app)
         try:
             yield
         finally:

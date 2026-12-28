@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+pysqlite:///./taskaty.db"
     taskaty_secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     taskaty_env: str = "development"
+    # First administrator, created at startup when both the email and the password are set
+    # (docs/architecture.md 11.2). Leaving both unset skips the bootstrap entirely.
+    taskaty_bootstrap_admin_email: str | None = None
+    taskaty_bootstrap_admin_password: str | None = None
+    taskaty_bootstrap_admin_name: str = "Taskaty Admin"
     access_token_ttl_minutes: int = 720
     attachment_dir: str = "./data/attachments"
     max_attachment_bytes: int = 10 * 1024 * 1024
