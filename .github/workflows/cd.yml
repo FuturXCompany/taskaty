@@ -18,6 +18,14 @@ jobs:
     permissions:
       contents: write         # create the GitHub Release and attach the image asset
       packages: write         # push to GHCR
+    outputs:
+      # The delivery channel is part of the run's job graph, so a run that published the
+      # image to GHCR is distinguishable from one that delivered it as a release asset
+      # without opening the job summary or the release notes.
+      channel: ${{ steps.publish.outputs.channel }}
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      asset: ${{ steps.publish.outputs.asset }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -113,6 +121,32 @@ jobs:
             echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
             echo "Saved the image to $ASSET."
           fi
+
+      # Exactly one of the next two steps runs, so the step list of the run itself names
+      # the channel that delivered the image. Each also emits a notice annotation, so the
+      # run's annotations state the channel and the image reference as well.
+      - name: Publish the image to GHCR
+        if: steps.publish.outputs.channel == 'ghcr'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=Delivery channel (GHCR)::The image $IMAGE:$TAG was published to the GitHub Container Registry."
+          echo "Delivery channel: GHCR ($IMAGE:$TAG)"
+
+      - name: Deliver the image as a release asset
+        if: steps.publish.outputs.channel == 'release-asset'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.publish.outputs.asset }}
+        run: |
+          set -euo pipefail
+          echo "::notice title=Delivery channel (release asset)::GHCR denied the push; the image $IMAGE:$TAG was delivered as the release asset $ASSET."
+          echo "Delivery channel: release asset ($ASSET) for $IMAGE:$TAG"
 
       - name: Verify the delivered image
         shell: bash
