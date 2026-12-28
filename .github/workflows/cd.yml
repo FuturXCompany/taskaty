@@ -193,6 +193,7 @@ jobs:
           echo "The delivered image passed the container smoke suite."
 
       - name: Create the GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -201,17 +202,50 @@ jobs:
           ASSET: ${{ steps.publish.outputs.asset }}
         run: |
           set -euo pipefail
-          if [ "$CHANNEL" = "ghcr" ]; then
-            DELIVERY="Container image: $IMAGE:$TAG (published to GHCR)"
+
+          case "$CHANNEL" in
+            ghcr)
+              DELIVERY_CHANNEL="GitHub Container Registry (GHCR)"
+              ;;
+            release-asset)
+              DELIVERY_CHANNEL="GitHub Release asset \`$ASSET\`"
+              ;;
+            *)
+              echo "The publish step reported no delivery channel; no release is created." >&2
+              exit 1
+              ;;
+          esac
+
+          # Generated notes and the notes text are never passed to the same `gh release
+          # create` invocation: `--generate-notes` produces the notes of the release, and
+          # the delivery block is appended afterwards with `gh release edit`, so the step
+          # relies on no combination of flags whose behaviour is undocumented.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A release for $TAG already exists; keeping it."
           else
-            DELIVERY="Container image: $IMAGE:$TAG (attached to this release as $ASSET)"
+            gh release create "$TAG" --generate-notes --title "Taskaty $TAG"
+            echo "Created the release for $TAG with generated notes."
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "A release for $TAG already exists; leaving its notes unchanged."
+          # The notes must state the delivery channel and the image reference. This runs
+          # whether the release was created just now or by an earlier run, so re-running
+          # delivery repairs a release whose notes lack the block and never adds it twice.
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          gh release view "$TAG" --json body --jq '.body // ""' > "$NOTES_FILE"
+
+          if grep -qF 'Delivery channel:' "$NOTES_FILE"; then
+            echo "The notes for $TAG already state the delivery channel."
           else
-            gh release create "$TAG" --generate-notes --title "Taskaty $TAG" \
-              --notes "$DELIVERY"
+            {
+              cat "$NOTES_FILE"
+              printf '\n\n## Delivery\n\n'
+              printf -- '- Delivery channel: %s\n' "$DELIVERY_CHANNEL"
+              printf -- '- Image: `%s`\n' "$IMAGE:$TAG"
+            } > "$NOTES_FILE.next"
+            mv "$NOTES_FILE.next" "$NOTES_FILE"
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            echo "The notes for $TAG now state the delivery channel and the image reference."
           fi
 
           if [ "$CHANNEL" = "release-asset" ]; then
