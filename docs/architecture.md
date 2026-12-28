@@ -1999,6 +1999,24 @@ jobs:
 carry the package scope, and `contents: write` is what allows the release to be created and
 the image asset to be attached with the default `GITHUB_TOKEN`.
 
+**The delivery channel is a job output.** The `deliver` job declares `outputs` sourced from
+the `meta` and `publish` steps, so the channel and the image reference are part of the
+run's job graph and are returned by the run API
+(`GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`) instead of living only in the job
+summary:
+
+```yaml
+    outputs:
+      channel: ${{ steps.publish.outputs.channel }}   # ghcr | release-asset
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      asset: ${{ steps.publish.outputs.asset }}
+```
+
+`channel` is `ghcr` when the image reached the registry and `release-asset` when the push
+was denied and the image was delivered as a release asset, so the two outcomes are
+distinguishable from the run itself.
+
 **One resolution of the tag and the image name.** A `meta` step resolves both once, and
 every later step consumes its outputs:
 
@@ -2058,14 +2076,33 @@ The flow, in order:
    step outputs, so the image is delivered as a GitHub Release asset instead. Only a
    failure outside that condition — the `docker build`, or the `docker save` — fails the
    step.
-6. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
+6. **Channel-specific step names.** Two conditional steps follow the publish step, and
+   exactly one of them runs:
+
+   ```yaml
+      - name: Publish the image to GHCR
+        if: steps.publish.outputs.channel == 'ghcr'
+        ...
+      - name: Deliver the image as a release asset
+        if: steps.publish.outputs.channel == 'release-asset'
+        ...
+   ```
+
+   The step list of the run therefore names the channel that delivered the image: the step
+   that ran is green and the other one is reported as skipped. Each of the two steps also
+   emits a `::notice::` annotation naming the channel and the image reference
+   (`$IMAGE:$TAG`, plus the asset name on the fallback), so the run's annotations state the
+   channel as well. Together with the job output above and the job summary below, the
+   channel is visible in the run's step list, its job outputs, its annotations and its
+   summary — a green `deliver` job no longer hides which channel was used.
+7. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
    the release asset when that was the channel, and starts *that* reference — never the
    local build output. It checks that the image declares a `HEALTHCHECK`, waits for it to
    report `healthy`, checks `GET /healthz` and that `GET /` serves the compiled frontend,
    and then runs `bash scripts/smoke http://127.0.0.1:8000` — the container smoke suite of
    §11.4 — against the delivered image. A `trap cleanup EXIT` removes the container even
    when a check fails, printing the last 100 lines of `docker logs` first.
-7. **Create the GitHub Release.** The step first maps the delivery channel to a label and
+8. **Create the GitHub Release.** The step first maps the delivery channel to a label and
    fails when the publish step reported no channel at all:
 
    ```bash
@@ -2090,7 +2127,7 @@ The flow, in order:
    behind by a half-failed run; a release exists with the block → nothing is written. When
    the image was delivered as a release asset, it is attached with
    `gh release upload --clobber`.
-8. **Report the delivery channel.** A final step with `if: always()` writes the version, the
+9. **Report the delivery channel.** A final step with `if: always()` writes the version, the
    image reference and which channel delivered the image (GHCR, the release asset, or
    nothing when the publish step did not complete) to the job summary.
 
@@ -2115,7 +2152,7 @@ each would add infrastructure that would slow the first release down.
 
 - **Push-based real-time updates.** v1.0.0 polls (§9). The SSE endpoint
   `GET /api/projects/{id}/events` is designed but not built.
-- **Email and push notifications.** Notifications are in-app only. The `notifications`
+- **Email and push notifications.** Notifications are in-app only; the `notifications`
   table is the delivery record; an email transport can be added behind it later.
 - **Password reset, email verification, OAuth/SSO and multi-factor authentication.**
   v1.0.0 has email + password sign-up and sign-in with bearer tokens.
