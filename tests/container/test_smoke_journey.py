@@ -474,10 +474,28 @@ def test_the_task_moves_through_every_stage_and_the_views_reflect_it(smoke_clien
     expect(card["status"] == "completed", CRITERION_WORKFLOW, "the card carries the new status")
     expect(card["subtask_count"] == 1, CRITERION_WORKFLOW, "the card counts its subtasks")
     expect(card["attachment_count"] == 1, CRITERION_WORKFLOW, "the card counts its attachments")
+    # The card carries the start date the task itself has, so the timeline can place it on
+    # a bar. This task was created with a start date, so the card shows that timestamp as
+    # it was stored rather than the midnight fallback a task without one gets.
     expect(
-        card["start_date"].endswith("T00:00:00Z"),
+        card["start_date"] == completed["start_date"],
         CRITERION_WORKFLOW,
-        "every card carries a start date so the timeline can place it on a bar",
+        f"the card in Completed should carry the start date of the task "
+        f"({completed['start_date']}), got {card['start_date']}",
+    )
+    # The task that has not started yet has no start date of its own, and its card still
+    # carries one: midnight of the day it was created.
+    todo_card = by_status["todo"]["tasks"][0]
+    expect(
+        todo_card["id"] == prerequisite_id,
+        CRITERION_WORKFLOW,
+        "the card in To Do is the prerequisite that has not started yet",
+    )
+    expect(
+        todo_card["start_date"].endswith("T00:00:00Z"),
+        CRITERION_WORKFLOW,
+        "a card for a task without a start date carries midnight of the day it was "
+        f"created, so the timeline can place it on a bar, got {todo_card['start_date']}",
     )
 
     listed = api(
@@ -829,23 +847,22 @@ def test_the_deadline_alert_sweep_reminds_notifies_and_is_idempotent(smoke_clien
         criterion=CRITERION_ALERTS,
         status=200,
     ).json()
-    expect(
-        first["reminders_created"] >= 2,
-        CRITERION_ALERTS,
-        "both assignees of the task due within the window should get a reminder, "
-        f"got {first['reminders_created']}",
+    # The running server sweeps for deadline alerts on its own timer as well, so a reminder
+    # or an overdue notification this run expects can already exist when the sweep below
+    # runs; the sweep then reports it as a skipped duplicate instead of creating it. Either
+    # way it has to account for the two reminders (both assignees of the task due soon) and
+    # the four overdue notifications (the workspace owner and manager for each of the two
+    # overdue tasks), and the checks below prove every recipient ends up with exactly one.
+    accounted = (
+        first["reminders_created"]
+        + first["overdue_notifications_created"]
+        + first["skipped_duplicates"]
     )
     expect(
-        first["overdue_flagged"] >= 1,
+        accounted >= 6,
         CRITERION_ALERTS,
-        "the task that just went past its due date should be flagged as overdue, "
-        f"got {first['overdue_flagged']}",
-    )
-    expect(
-        first["overdue_notifications_created"] >= 4,
-        CRITERION_ALERTS,
-        "each overdue task should notify the workspace owner and manager, "
-        f"got {first['overdue_notifications_created']}",
+        "the sweep should account for the two reminders and the four overdue notifications "
+        f"of the task due soon and the two overdue tasks, got {accounted}",
     )
     expect(first["ran_at"].endswith("Z"), CRITERION_ALERTS, "the run reports when it ran")
 
