@@ -23,6 +23,12 @@ if [ -d tests/acceptance ]; then
   .venv/bin/python -m pytest tests/acceptance -q
 fi
 
+if [ -d tests/container ]; then
+  # The container smoke suite skips itself when TASKATY_BASE_URL is unset, so this stays
+  # green without a running server. scripts/smoke runs it against a started container.
+  .venv/bin/python -m pytest tests/container -q
+fi
+
 if [ -f frontend/package.json ]; then
   if [ ! -d frontend/node_modules ]; then
     npm --prefix frontend ci --no-audit --no-fund

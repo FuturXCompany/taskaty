@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Runs the Taskaty container smoke suite against a running server.
+#
+# Usage: bash scripts/smoke [base-url]        (default http://127.0.0.1:8000)
+#
+# The suite in tests/container/ drives the running server over real HTTP, so a server has
+# to be up already (see tests/container/README.md). The script exits non-zero when a check
+# fails.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+BASE_URL="${1:-http://127.0.0.1:8000}"
+
+if [ ! -d .venv ]; then
+  python3 -m venv .venv
+fi
+
+if [ "${TASKATY_SKIP_INSTALL:-0}" != "1" ]; then
+  .venv/bin/python -m pip install --quiet -r requirements-dev.txt
+fi
+
+# The suite talks to the server over HTTP. These keep the in-process application that
+# tests/conftest.py imports at collection time away from any real database file.
+export TASKATY_ENV=test
+export DATABASE_URL="sqlite+pysqlite:///:memory:"
+export TASKATY_SECRET_KEY="test-secret-key-not-for-production"
+export ALERT_SCHEDULER_ENABLED=false
+
+export TASKATY_BASE_URL="${BASE_URL%/}"
+
+echo "Running the container smoke suite against $TASKATY_BASE_URL"
+.venv/bin/python -m pytest tests/container -q
