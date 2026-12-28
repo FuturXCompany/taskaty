@@ -1761,14 +1761,15 @@ It performs these steps in order, and stops at the first failure:
    `python3 -m venv .venv`; then install `requirements-dev.txt` unless
    `TASKATY_SKIP_INSTALL=1`. This makes the script self-sufficient: it works on a bare
    GitHub runner with no prior setup step.
-2. **Bootstrap the frontend dependencies.** If `frontend/node_modules` is missing, run
-   `npm --prefix frontend ci --no-audit --no-fund` (which requires the committed
-   `frontend/package-lock.json`, §10).
-3. **Backend tests** — `.venv/bin/python -m pytest tests/backend -q`.
-4. **Acceptance tests** — `.venv/bin/python -m pytest tests/acceptance -q`.
-5. **Container smoke suite** — `.venv/bin/python -m pytest tests/container -q`. The suite
+2. **Backend tests** — `.venv/bin/python -m pytest tests/backend -q`.
+3. **Acceptance tests** — `.venv/bin/python -m pytest tests/acceptance -q`.
+4. **Container smoke suite** — `.venv/bin/python -m pytest tests/container -q`. The suite
    skips itself when `TASKATY_BASE_URL` is unset, so this step stays green without a
    running server; `scripts/smoke` runs it against a started container (§11.4).
+5. **Bootstrap the frontend dependencies.** Inside the `frontend/package.json` guard, if
+   `frontend/node_modules` is missing, run `npm --prefix frontend ci --no-audit --no-fund`
+   (which requires the committed `frontend/package-lock.json`, §10). This runs after the
+   container smoke suite and immediately before the frontend type check.
 6. **Frontend type check** — `npm --prefix frontend run typecheck` (`tsc --noEmit`).
 7. **Frontend UI tests** — `npm --prefix frontend run test:ui` (Vitest in run mode).
 
@@ -2032,13 +2033,31 @@ The flow, in order:
    `gh api` and prints whether the package exists and whether it is reported as linked to
    the repository. It never fails the job; it exists so that a denied push can be diagnosed
    from the log.
-5. **Build and publish.** `docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .` and then
-   `docker push` of both tags under `set -euo pipefail`, so a denied push of the version tag
-   fails the step immediately instead of continuing to `latest`. **GHCR is the primary
-   delivery channel.** If the registry denies the push, the step does not fail: it
-   `docker save`s the image, gzips it to `taskaty-<tag>-image.tar.gz` and records
-   `channel=release-asset` and the asset name as step outputs, so the image is delivered as
-   a GitHub Release asset instead.
+5. **Build and publish.** `docker build -t "$IMAGE:$TAG" -t "$IMAGE:latest" .`, then both
+   pushes are wrapped in a single condition:
+
+   ```bash
+   if docker push "$IMAGE:$TAG" && docker push "$IMAGE:latest"; then
+     echo "channel=ghcr" >> "$GITHUB_OUTPUT"
+     echo "Published $IMAGE:$TAG to GHCR."
+   else
+     echo "::warning::GHCR denied the push; delivering the image as a release asset instead."
+     ASSET="taskaty-${TAG}-image.tar.gz"
+     docker save "$IMAGE:$TAG" | gzip -9 > "$ASSET"
+     echo "channel=release-asset" >> "$GITHUB_OUTPUT"
+     echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+     echo "Saved the image to $ASSET."
+   fi
+   ```
+
+   **GHCR is the primary delivery channel.** The `&&` short-circuits, so a denied push of
+   the version tag means `latest` is not pushed either — and because both pushes sit inside
+   the `if` condition, the failure does not trip `set -e`: the step takes the `else` branch
+   and **does not fail**. It emits a `::warning::`, `docker save`s the image, gzips it to
+   `taskaty-<tag>-image.tar.gz` and records `channel=release-asset` and the asset name as
+   step outputs, so the image is delivered as a GitHub Release asset instead. Only a
+   failure outside that condition — the `docker build`, or the `docker save` — fails the
+   step.
 6. **Verify the delivered image.** The step pulls `$IMAGE:$TAG` from GHCR, or `docker load`s
    the release asset when that was the channel, and starts *that* reference — never the
    local build output. It checks that the image declares a `HEALTHCHECK`, waits for it to
@@ -2046,12 +2065,31 @@ The flow, in order:
    and then runs `bash scripts/smoke http://127.0.0.1:8000` — the container smoke suite of
    §11.4 — against the delivered image. A `trap cleanup EXIT` removes the container even
    when a check fails, printing the last 100 lines of `docker logs` first.
-7. **Create the GitHub Release.** `gh release create "$TAG" --generate-notes --title
-   "Taskaty $TAG" --notes "$DELIVERY"`, where `$DELIVERY` names the image and the channel
-   that delivered it. The step is idempotent: when `gh release view "$TAG"` succeeds the
-   existing release is left unchanged and the job does not fail, so re-running delivery for
-   a tag that already has a release is safe. When the image was delivered as a release
-   asset, it is attached with `gh release upload --clobber`.
+7. **Create the GitHub Release.** The step first maps the delivery channel to a label and
+   fails when the publish step reported no channel at all:
+
+   ```bash
+   case "$CHANNEL" in
+     ghcr)          DELIVERY_CHANNEL="GitHub Container Registry (GHCR)" ;;
+     release-asset) DELIVERY_CHANNEL="GitHub Release asset \`$ASSET\`" ;;
+     *)             echo "The publish step reported no delivery channel; no release is created." >&2
+                    exit 1 ;;
+   esac
+   ```
+
+   The release is created with the generated notes only —
+   `gh release create "$TAG" --generate-notes --title "Taskaty $TAG"` — with **no notes text
+   on the same call**, so the generated notes are never overwritten. The body is then read
+   back with `gh release view "$TAG" --json body --jq '.body // ""'` into a temporary file,
+   and a `## Delivery` block naming the delivery channel and the image reference is appended
+   with `gh release edit "$TAG" --notes-file`, **only when the marker `Delivery channel:`
+   is absent** from the body.
+
+   The step is idempotent in three cases: no release for the tag yet → create it and append
+   the block; a release exists without the block → append it, which repairs a release left
+   behind by a half-failed run; a release exists with the block → nothing is written. When
+   the image was delivered as a release asset, it is attached with
+   `gh release upload --clobber`.
 8. **Report the delivery channel.** A final step with `if: always()` writes the version, the
    image reference and which channel delivered the image (GHCR, the release asset, or
    nothing when the publish step did not complete) to the job summary.
