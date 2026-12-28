@@ -42,6 +42,9 @@ def settings(tmp_path) -> Settings:
         attachment_dir=str(tmp_path / "attachments"),
         alert_scheduler_enabled=False,
         max_attachment_bytes=1024 * 1024,
+        # The bootstrap administrator is opt-in: no test inherits it from the environment.
+        taskaty_bootstrap_admin_email=None,
+        taskaty_bootstrap_admin_password=None,
     )
 
 
